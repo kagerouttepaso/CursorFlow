@@ -1,0 +1,12 @@
+/target/
+/.vs/
+/.idea/
+/.vscode/
+/config.json
+*.pdb
+*.log
+*.tmp
+*.mp4
+*.bgra
+.env
+.env.*

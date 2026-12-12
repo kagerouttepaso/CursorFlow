@@ -1,0 +1,252 @@
+use super::*;
+use crate::{config::Preset, motion::Motion};
+
+mod timing;
+
+fn pixels(gpu: &Pipeline, c: &Constants, width: u32, height: u32) -> Result<Vec<u8>> {
+    preview::readback(gpu, c, width, height, &[])
+}
+#[test]
+fn preset_cards_are_distinct() -> Result<()> {
+    let gpu = Pipeline::new()?;
+    let images = preview::previews(&gpu, &Preset::default())?;
+    assert_eq!(images.len(), crate::config::Kind::ALL.len());
+    for (i, image) in images.iter().enumerate() {
+        assert!(images[..i].iter().all(|other| other != image));
+        assert!(
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 60 || p[1] > 60 || p[2] > 60)
+                .count()
+                > 200
+        );
+    }
+    Ok(())
+}
+#[test]
+fn shake_only_dims_the_background_even_when_stopping() -> Result<()> {
+    let gpu = Pipeline::new()?;
+    let mut c = Constants::new(&[]);
+    c.frame[0] = [0., 0., 1. / 720., 1. / 32.];
+    c.frame[2][0] = 0.30;
+    for energy in [0., 0.1, 0.5, 1., 0.2, 0.] {
+        c.frame[1] = [360., 16., 1., energy];
+        let data = pixels(&gpu, &c, 720, 32)?;
+        assert!(
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel == &data[..4])
+        );
+        assert!((data[3] as f32 - 255. * 0.30 * energy).abs() <= 1.);
+    }
+    Ok(())
+}
+
+#[test]
+fn slow_strokes_and_stopping_do_not_fold_the_pattern_around_the_cursor() {
+    use crate::config::Kind;
+    let mut cfg = Preset::default();
+    cfg.trail.lifetime = 0.3;
+    for kind in [Kind::Silk, Kind::Aurora, Kind::Ink] {
+        cfg.select(kind);
+        let mut m = Motion::default();
+        let mut knots = vec![];
+        for i in 0..=500 {
+            let t = i as f64 / 1000.;
+            m.push(Point((t * 110.).round() as f32, 1.), t, 1., &cfg);
+        }
+        let short = cfg.compose(&m.frame(0.5, &cfg), &mut knots);
+        assert_eq!(short.detail, 0.);
+        assert!(short.opacity > 0.9);
+        for i in 1..=300 {
+            m.push(
+                Point(55. + i as f32 * 2., 1.),
+                0.5 + i as f64 / 1000.,
+                1.,
+                &cfg,
+            );
+        }
+        assert_eq!(cfg.compose(&m.frame(0.8, &cfg), &mut knots).detail, 1.);
+        let rest = cfg.compose(&m.frame(0.90, &cfg), &mut knots);
+        assert_eq!(rest.detail, 0.);
+        assert!(rest.opacity > 0.);
+    }
+}
+
+#[test]
+fn comet_sparks_keep_moving_beyond_the_ribbon_and_expire() -> Result<()> {
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    cfg.select(crate::config::Kind::Comet);
+    let mut emitter = crate::effects::comet::Comet::default();
+    for i in 0..=200 {
+        emitter.push(Point(30. + i as f32, 64.), i as f64 * 0.001, 1., 0., &cfg);
+    }
+    let mut constants = Constants::new(&[]);
+    constants.frame[0] = [0., 0., 1. / 320., 1. / 128.];
+    constants.frame[3] = [1., 0.8, 0.3, 1.];
+    let mut render = |t| {
+        let stars = emitter.sample(t);
+        let bounds = particles::bounds(stars);
+        let data = preview::readback(&gpu, &constants, 320, 128, stars)?;
+        let mut lit = 0;
+        for (i, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] == 0 {
+                continue;
+            }
+            let b = bounds.unwrap();
+            let x = (i % 320) as i32;
+            let y = (i / 320) as i32;
+            assert!((b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y));
+            lit += 1;
+        }
+        Ok::<_, Error>((data, lit))
+    };
+    let (first, n) = render(0.20)?;
+    let (next, m) = render(0.245)?;
+    assert!(n > 30 && m > 30 && first != next);
+    assert_eq!(render(0.8)?.1, 0);
+    Ok(())
+}
+
+#[test]
+fn crossing_preserves_both_strokes_without_overexposure() -> Result<()> {
+    use crate::config::Kind;
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    // 画面の外で折り返し、斜めに交差する2本。個別に描いた場合と全画素を照合する。
+    let knot = |x, y, u, radius| Knot {
+        pos: Point(x, y),
+        u,
+        radius,
+    };
+    let path = [
+        knot(-120., 30., 0., 33.),
+        knot(360., 84., 0.12, 32.),
+        knot(360., 27., 0.27, 29.),
+        knot(-120., 93., 0.43, 24.),
+    ];
+    for kind in [Kind::Silk, Kind::Aurora, Kind::Ink] {
+        cfg.select(kind);
+        for power in [0., 0.42, 0.75, 1.] {
+            let mut frame = cfg.compose(&Motion::default().frame(0., &cfg), &mut vec![]);
+            frame.energy = power;
+            frame.detail = 1.;
+            frame.charge = power;
+            frame.opacity = 1.;
+            frame.scale = 1.;
+            frame.dim = 0.;
+            let draw = |knots: &[Knot]| {
+                let mut constants = Constants::scene(&frame, knots);
+                constants.frame[0] = [0., 0., 1. / 240., 1. / 120.];
+                constants.quad = [0., 0., 240., 120.];
+                pixels(&gpu, &constants, 240, 120)
+            };
+            let a = draw(&path[..2])?;
+            let b = draw(&path[2..])?;
+            let both = draw(&path)?;
+            let error = (0..both.len())
+                .map(|i| both[i].abs_diff(a[i].max(b[i])))
+                .max()
+                .unwrap();
+            assert!(error <= 1, "{kind:?} 強さ {power} 最大階調差 {error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_stroke_stays_inside_taper_and_never_accumulates() -> Result<()> {
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    cfg.trail.half_width = 18.;
+    for (name, path) in [
+        (
+            "hairpin",
+            (|t: f32| Point(280. - (t - 0.5).abs() * 460., 85. + 10. * t)) as fn(f32) -> Point,
+        ),
+        ("slow", |t: f32| {
+            Point(
+                130. + t * 45.,
+                100. + 12. * (t * std::f32::consts::PI).sin(),
+            )
+        }),
+        ("cross", |t: f32| {
+            Point(160. + 110. * (t * 6.).sin(), 100. + 60. * (t * 12.).sin())
+        }),
+    ] {
+        let mut motion = Motion::default();
+        for i in 0..=100 {
+            motion.push(path(i as f32 / 100.), i as f64 * 0.002, 1., &cfg);
+        }
+        let mut knots = vec![];
+        cfg.compose(&motion.frame(0.2, &cfg), &mut knots);
+        let mut c = Constants::new(&knots);
+        let r = c.extent().unwrap();
+        c.frame[0] = [0., 0., 1. / 320., 1. / 200.];
+        c.frame[3] = [1., 1., 1., 0.5];
+        c.quad = [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
+        let alpha = pixels(&gpu, &c, 320, 200)?.into_iter().skip(3).step_by(4);
+        let mut lit = 0;
+        let mut outside = 0;
+        for (i, a) in alpha.enumerate() {
+            if a == 0 {
+                continue;
+            }
+            assert!(a <= 128, "{name}: alpha={a}");
+            lit += 1;
+            let p = Point((i % 320) as f32 + 0.5, (i / 320) as f32 + 0.5);
+            // 各区間を端の半径で線形に絞った領域と独立に照合。
+            if !knots.windows(2).any(|w| {
+                let d = w[1].pos - w[0].pos;
+                let v = p - w[0].pos;
+                let t = ((v.0 * d.0 + v.1 * d.1) / (d.0 * d.0 + d.1 * d.1).max(1e-6)).clamp(0., 1.);
+                let v = v - d * t;
+                v.0.hypot(v.1) <= w[0].radius * (1. - t) + w[1].radius * t
+            }) {
+                outside += 1;
+            }
+        }
+        eprintln!("{name}: {lit} lit, {outside} outside");
+        assert!(lit > 150);
+        assert_eq!(outside, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_secondary_surface_keeps_primary_and_can_recover() -> Result<()> {
+    let instance =
+        unsafe { HINSTANCE(windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.0) };
+    register(instance)?;
+    let owner = crate::owner(instance)?;
+    let mut renderer = Renderer::new()?;
+    let primary = RECT {
+        right: 240,
+        bottom: 120,
+        ..Default::default()
+    };
+    renderer.refresh_areas(instance, owner.0, &[primary])?;
+    let window = renderer.screens[0].window.0;
+    // 幅ゼロの仮想画面はDXGIの合成用スワップチェーンを作れない。
+    let mut secondary = RECT {
+        left: 240,
+        right: 240,
+        ..primary
+    };
+    assert!(
+        renderer
+            .refresh_areas(instance, owner.0, &[primary, secondary])
+            .is_err()
+    );
+    assert_eq!(renderer.screens.len(), 1);
+    assert_eq!(renderer.screens[0].window.0, window);
+    secondary.right = 480;
+    renderer.refresh_areas(instance, owner.0, &[primary, secondary])?;
+    assert_eq!(renderer.screens.len(), 2);
+    assert_eq!(renderer.screens[0].window.0, window);
+    Ok(())
+}

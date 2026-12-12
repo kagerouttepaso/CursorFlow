@@ -1,0 +1,640 @@
+#![windows_subsystem = "windows"]
+
+mod accent;
+mod config;
+mod effects;
+mod fullscreen;
+mod limits;
+mod motion;
+mod renderer;
+mod settings;
+
+use config::{Kind, Preset};
+use motion::{Motion, Point};
+use renderer::{CHECK_DEVICE, Renderer};
+use std::{cell::Cell, mem::size_of, ptr, time::Instant};
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{CreateMutexW, INFINITE},
+        },
+        UI::{
+            Input::{KeyboardAndMouse::*, *},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{Error, PCWSTR, Result, w},
+};
+
+const CLASS: PCWSTR = w!("CursorFlow.Owner");
+const TRAY: u32 = WM_APP + 1;
+const RETRY_GPU: usize = 1;
+const RETRY_TRAY: usize = 2;
+const TOGGLE: usize = 1;
+const EXIT: usize = 2;
+const SETTINGS: usize = 3;
+const SELECT: usize = 10;
+const SINGLE_CLICK: usize = 3;
+
+// Win32 が同期的に再入しても、メッセージ処理と描画が同じ状態を可変借用しない。
+#[derive(Default, Clone, Copy)]
+struct Events {
+    input: bool,
+    check: bool,
+    rebuild: bool,
+    tray: bool,
+    toggle: bool,
+    menu: bool,
+    settings: bool,
+    accent: bool,
+    quit: bool,
+}
+thread_local! {
+    static EVENTS: Cell<Events> = Cell::default();
+    static DOUBLE_CLICK: Cell<bool> = const { Cell::new(false) };
+    static EXPLORER: Cell<u32> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let mut events = EVENTS.get();
+        match msg {
+            WM_INPUT => {
+                let mut input = RAWINPUT::default();
+                let mut bytes = size_of::<RAWINPUT>() as u32;
+                if GetRawInputData(
+                    HRAWINPUT(lp.0 as _),
+                    RID_INPUT,
+                    Some(ptr::from_mut(&mut input).cast()),
+                    &mut bytes,
+                    size_of::<RAWINPUTHEADER>() as u32,
+                ) != u32::MAX
+                    && input.header.dwType == RIM_TYPEMOUSE.0
+                {
+                    let mouse = input.data.mouse;
+                    events.input |= mouse.lLastX != 0
+                        || mouse.lLastY != 0
+                        || mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0;
+                }
+            }
+            accent::CHANGED
+            | WM_SETTINGCHANGE
+            | WM_SYSCOLORCHANGE
+            | WM_DWMCOLORIZATIONCOLORCHANGED => events.accent = true,
+            WM_DISPLAYCHANGE | WM_DEVICECHANGE | WM_DPICHANGED => events.rebuild = true,
+            WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => events.rebuild = true,
+            WM_TIMER if wp.0 == RETRY_GPU => events.rebuild = true,
+            WM_TIMER if wp.0 == RETRY_TRAY => events.tray = true,
+            CHECK_DEVICE => events.check = true,
+            WM_TIMER if wp.0 == SINGLE_CLICK => {
+                let _ = KillTimer(Some(hwnd), SINGLE_CLICK);
+                events.toggle ^= true;
+            }
+            TRAY if lp.0 == WM_LBUTTONDBLCLK as isize => {
+                let _ = KillTimer(Some(hwnd), SINGLE_CLICK);
+                DOUBLE_CLICK.set(true);
+                events.settings = true;
+            }
+            TRAY if lp.0 == WM_LBUTTONUP as isize => {
+                if !DOUBLE_CLICK.replace(false) {
+                    SetTimer(Some(hwnd), SINGLE_CLICK, GetDoubleClickTime(), None);
+                }
+            }
+            TRAY if lp.0 == WM_RBUTTONUP as isize => events.menu = true,
+            WM_CLOSE => events.quit = true,
+            m if m != 0 && m == EXPLORER.get() => events.tray = true,
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        EVENTS.set(events);
+        if msg == WM_INPUT || msg == WM_DEVICECHANGE || msg == WM_POWERBROADCAST {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        LRESULT(0)
+    }
+}
+
+struct Tray {
+    data: NOTIFYICONDATAW,
+}
+impl Tray {
+    fn new(hwnd: HWND, instance: HINSTANCE) -> Result<Self> {
+        let icon = unsafe { LoadIconW(Some(instance), PCWSTR(1 as _))? };
+        Ok(Self {
+            data: NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: TRAY,
+                hIcon: icon,
+                ..Default::default()
+            },
+        })
+    }
+
+    fn update(&mut self, enabled: bool, add: bool) {
+        let tip = if enabled {
+            "CursorFlow"
+        } else {
+            "CursorFlow（軌跡を一時停止中）"
+        };
+        self.data.szTip.fill(0);
+        for (dst, c) in self.data.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = c;
+        }
+        let hwnd = Some(self.data.hWnd);
+        unsafe {
+            if (add && Shell_NotifyIconW(NIM_ADD, &self.data).as_bool())
+                || Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool()
+            {
+                let _ = KillTimer(hwnd, RETRY_TRAY);
+            } else {
+                SetTimer(hwnd, RETRY_TRAY, 1000, None);
+            }
+        }
+    }
+
+    fn menu(&self, cfg: &Preset) -> Result<usize> {
+        struct Menu(HMENU);
+        impl Drop for Menu {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyMenu(self.0);
+                }
+            }
+        }
+        unsafe {
+            let owner = self.data.hWnd;
+            let mut p = POINT::default();
+            GetCursorPos(&mut p)?;
+            let root = Menu(CreatePopupMenu()?);
+            AppendMenuW(
+                root.0,
+                MF_STRING,
+                TOGGLE,
+                if cfg.trail.enabled {
+                    w!("軌跡の一時停止")
+                } else {
+                    w!("軌跡の再開")
+                },
+            )?;
+            AppendMenuW(root.0, MF_STRING, SETTINGS, w!("設定..."))?;
+            AppendMenuW(root.0, MF_SEPARATOR, 0, None)?;
+            for kind in Kind::ALL {
+                let mark = if kind == cfg.kind {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                AppendMenuW(
+                    root.0,
+                    MF_STRING | mark,
+                    SELECT + kind as usize,
+                    &windows::core::HSTRING::from(kind.name()),
+                )?;
+            }
+            AppendMenuW(root.0, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(root.0, MF_STRING, EXIT, w!("終了"))?;
+            let _ = SetForegroundWindow(owner);
+            let id = TrackPopupMenu(
+                root.0,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                p.x,
+                p.y,
+                None,
+                owner,
+                None,
+            );
+            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+            Ok(id.0 as usize)
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
+        }
+    }
+}
+
+// 最新順の履歴を照合。同じミリ秒に同じ座標まで戻ったときも、直前の並びで識別する。
+fn history_count(points: &[MOUSEMOVEPOINT], previous: &[MOUSEMOVEPOINT]) -> usize {
+    let key = |p: &MOUSEMOVEPOINT| (p.x, p.y, p.time);
+    for i in points.len().saturating_sub(previous.len())..points.len() {
+        let overlap = (points.len() - i).min(previous.len());
+        if points[i..i + overlap]
+            .iter()
+            .map(key)
+            .eq(previous[..overlap].iter().map(key))
+        {
+            return i;
+        }
+    }
+    points
+        .iter()
+        .take_while(|p| p.time.wrapping_sub(previous[0].time) as i32 > 0)
+        .count()
+}
+
+#[test]
+fn history_recovers_round_trips_without_replaying_old_samples() {
+    let p = |x, time| MOUSEMOVEPOINT {
+        x,
+        time,
+        ..Default::default()
+    };
+    let old = [p(10, 9), p(8, 8)];
+    let mut history = [p(10, 11), p(12, 10), old[0], old[1]];
+    assert_eq!(history_count(&history, &old), 2);
+    assert_eq!(history_count(&history, &history), 0);
+    history[0].time = 9;
+    history[1].time = 9;
+    assert_eq!(history_count(&history, &old), 2);
+    assert_eq!(history_count(&history[..3], &old[..1]), 2);
+    assert_eq!(history_count(&[p(2, 1), p(1, 0)], &[p(0, u32::MAX)]), 2);
+}
+
+// GMMP_USE_DISPLAY_POINTS は負座標も下位16ビットで返す。仮想画面の左上を
+// 基準に折り返すと、端の1 px 外が反対方向の 65,535 px 先に化ける。
+fn history_point(p: MOUSEMOVEPOINT, desktop: RECT) -> Option<Point> {
+    let x = p.x as i16 as i32;
+    let y = p.y as i16 as i32;
+    ((desktop.left..desktop.right).contains(&x) && (desktop.top..desktop.bottom).contains(&y))
+        .then_some(Point(x as f32, y as f32))
+}
+
+#[test]
+fn history_skips_offscreen_samples_without_wrapping_or_losing_negative_monitors() {
+    let mut desktop = RECT {
+        left: 0,
+        top: 0,
+        right: 3440,
+        bottom: 1440,
+    };
+    let p = |x, y| MOUSEMOVEPOINT {
+        x,
+        y,
+        ..Default::default()
+    };
+    let path = [p(1, 7), p(65535, 7), p(0, 7), p(0, 65535), p(0, 0)];
+    let visible: Vec<_> = path
+        .iter()
+        .filter_map(|&p| history_point(p, desktop))
+        .collect();
+    assert_eq!(visible, [Point(1., 7.), Point(0., 7.), Point(0., 0.)]);
+    assert_eq!(history_point(p(3440, 7), desktop), None);
+    assert_eq!(history_point(p(7, 1440), desktop), None);
+
+    desktop.left = -1920;
+    desktop.top = -1080;
+    assert_eq!(
+        history_point(p(65535, 65535), desktop),
+        Some(Point(-1., -1.))
+    );
+    assert_eq!(
+        history_point(p(65536 - 1920, -1080), desktop),
+        Some(Point(-1920., -1080.))
+    );
+    assert_eq!(history_point(p(-1921, 0), desktop), None);
+    assert_eq!(history_point(p(0, -1081), desktop), None);
+    assert_eq!(
+        history_point(p(3439, 1439), desktop),
+        Some(Point(3439., 1439.))
+    );
+}
+
+#[derive(Default)]
+struct Input {
+    previous: Vec<MOUSEMOVEPOINT>,
+    read_at: f64,
+}
+impl Input {
+    fn read(&mut self, now: f64, mut emit: impl FnMut(Point, f64)) {
+        let mut pos = POINT::default();
+        if unsafe { GetCursorPos(&mut pos) }.is_err() {
+            return;
+        }
+        let point = Point(pos.x as f32, pos.y as f32);
+        // Raw Input は通知だけに使い、加速と画面端を反映済みの OS の履歴を補う。
+        let query = MOUSEMOVEPOINT {
+            x: pos.x & 65535,
+            y: pos.y & 65535,
+            ..Default::default()
+        };
+        let mut buf = [MOUSEMOVEPOINT::default(); 64];
+        let n = unsafe {
+            GetMouseMovePointsEx(
+                size_of::<MOUSEMOVEPOINT>() as u32,
+                &query,
+                &mut buf,
+                GMMP_USE_DISPLAY_POINTS,
+            )
+        };
+        if n < 1 {
+            self.previous.clear();
+            emit(point, now);
+            return;
+        }
+        let points = &buf[..n as usize];
+        if points[0].x & 65535 != query.x || points[0].y & 65535 != query.y {
+            self.previous.clear();
+        } else {
+            let count = if self.previous.is_empty() {
+                1
+            } else {
+                history_count(points, &self.previous)
+            };
+            if count == 0 {
+                return;
+            }
+            let time = self.read_at;
+            self.read_at = now;
+            self.previous.clear();
+            self.previous.extend_from_slice(points);
+            if count > 1 {
+                let desktop = unsafe {
+                    let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    RECT {
+                        left,
+                        top,
+                        right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    }
+                };
+                let span =
+                    f64::from(points[0].time.wrapping_sub(points[count - 1].time)) * 0.001 + 0.016;
+                let start = time.max(now - span);
+                for i in (1..count).rev() {
+                    if let Some(p) = history_point(points[i], desktop) {
+                        emit(p, now - (now - start) * i as f64 / count as f64);
+                    }
+                }
+            }
+        }
+        emit(point, now);
+    }
+}
+
+struct Owner(HWND);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+fn owner(instance: HINSTANCE) -> Result<Owner> {
+    unsafe {
+        let wc = WNDCLASSW {
+            hInstance: instance,
+            lpszClassName: CLASS,
+            lpfnWndProc: Some(owner_proc),
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(Error::from_thread());
+        }
+        // 非表示のトップレベルウィンドウで Explorer とディスプレイの通知を受け取る。
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CLASS,
+            w!("CursorFlow"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        Ok(Owner(hwnd))
+    }
+}
+
+fn listen(hwnd: HWND, enabled: bool) -> Result<()> {
+    unsafe {
+        RegisterRawInputDevices(
+            &[RAWINPUTDEVICE {
+                usUsagePage: 1,
+                usUsage: 2,
+                dwFlags: if enabled {
+                    RIDEV_INPUTSINK
+                } else {
+                    RIDEV_REMOVE
+                },
+                hwndTarget: if enabled { hwnd } else { HWND::default() },
+            }],
+            size_of::<RAWINPUTDEVICE>() as u32,
+        )
+    }
+}
+
+fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
+    let clock = Instant::now();
+    let path = Preset::path();
+    let mut cfg = path
+        .as_deref()
+        .and_then(|p| Preset::load(p).ok())
+        .unwrap_or_default();
+    let mut panel = settings::Panel::default();
+    let accent = accent::Accent::watch(hwnd);
+    cfg.set_accent(accent.rgb());
+    let mut tray = Tray::new(hwnd, instance)?;
+    let mut renderer = None::<Renderer>;
+    let mut motion = Motion::default();
+    let mut comet = effects::comet::Comet::default();
+    let mut knots = Vec::with_capacity(limits::MAX_SEGMENTS + 1);
+    let mut input = Input::default();
+    let mut waits = Vec::new();
+    let mut open_menu = false;
+    let mut signaled = None;
+    let mut fullscreen = fullscreen::Watch::new()?;
+    listen(hwnd, true)?;
+    unsafe {
+        EXPLORER.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+    }
+    tray.update(cfg.trail.enabled, true);
+    EVENTS.set(Events {
+        rebuild: true,
+        ..Default::default()
+    });
+    loop {
+        let mut msg = MSG::default();
+        // 高ポーリングレートのマウスでも、待機解除された画面を先送りしない。
+        for _ in 0..128 {
+            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                panel.apply(&mut cfg, path.as_deref())?;
+                return panel.flush(&cfg, path.as_deref(), true);
+            }
+            unsafe {
+                if !panel.dialog_message(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        let e = EVENTS.take();
+        if e.quit {
+            panel.apply(&mut cfg, path.as_deref())?;
+            return panel.flush(&cfg, path.as_deref(), true);
+        }
+        if e.tray {
+            tray.update(cfg.trail.enabled, true);
+        }
+        if e.rebuild || (e.check && renderer.as_ref().is_some_and(|r| !r.valid())) {
+            if renderer.as_ref().is_none_or(|r| !r.valid()) {
+                renderer = Renderer::new().ok();
+                signaled = None;
+            }
+            let ready = renderer
+                .as_mut()
+                .is_some_and(|gpu| gpu.refresh(instance, hwnd).is_ok());
+            unsafe {
+                if ready {
+                    let _ = KillTimer(Some(hwnd), RETRY_GPU);
+                } else {
+                    SetTimer(Some(hwnd), RETRY_GPU, 1000, None);
+                }
+            }
+        }
+        open_menu |= e.menu;
+        if e.toggle {
+            cfg.trail.enabled = !cfg.trail.enabled;
+            tray.update(cfg.trail.enabled, false);
+        }
+        let switched = fullscreen.update(e.rebuild)?;
+        if switched {
+            listen(hwnd, !fullscreen.paused())?;
+            if fullscreen.paused()
+                && let Some(gpu) = renderer.as_mut()
+            {
+                gpu.suspend(signaled.take());
+            }
+        }
+        if e.menu || e.toggle || switched {
+            motion = Motion::default();
+            comet = effects::comet::Comet::default();
+            input = Input::default();
+        }
+        let theme_changed = (e.accent || e.settings) && cfg.set_accent(accent.rgb());
+        if theme_changed && panel.visible() {
+            panel.sync_external(&mut cfg)?;
+        }
+        let old_color = cfg.color();
+        let old_kind = cfg.kind;
+        let changed = panel.apply(&mut cfg, path.as_deref())?;
+        if cfg.kind != old_kind {
+            comet = effects::comet::Comet::default();
+        }
+        if (e.settings
+            || (panel.visible() && (theme_changed || changed && old_color != cfg.color())))
+            && let Some(gpu) = &renderer
+        {
+            panel.set_previews(gpu.previews(&cfg).unwrap_or_default());
+        }
+        if e.settings {
+            panel.show(instance, &mut cfg)?;
+        }
+        let now = clock.elapsed().as_secs_f64();
+        if !fullscreen.paused()
+            && let Some(gpu) = renderer.as_mut()
+        {
+            let before = motion.locating(now, &cfg);
+            if e.input && !open_menu && !switched {
+                input.read(now, |p, t| {
+                    let scale = gpu.scale(p);
+                    motion.push(p, t, scale, &cfg);
+                    if cfg.kind == Kind::Comet {
+                        comet.push(p, t, scale, motion.energy(t, &cfg), &cfg);
+                    }
+                });
+            }
+            let started = e.input && (waits.is_empty() || (!before && motion.locating(now, &cfg)));
+            if signaled.is_some() || started || changed || theme_changed || e.menu || e.toggle {
+                let state = motion.frame(now, &cfg);
+                let frame = cfg.compose(&state, &mut knots);
+                let sparks = if cfg.kind == Kind::Comet {
+                    comet.sample(state.time)
+                } else {
+                    &[]
+                };
+                if gpu.render(&frame, &knots, sparks, signaled.take()).is_err() {
+                    // 画面切り替え中にデバイスを作れない期間もトレイ操作は維持する。
+                    renderer = None;
+                    unsafe {
+                        SetTimer(Some(hwnd), RETRY_GPU, 1000, None);
+                    }
+                }
+            }
+        }
+        if panel.tick() || changed || e.settings {
+            panel.meter(motion.meter(now, &cfg), &cfg);
+        }
+        waits.clear();
+        if let Some(gpu) = &renderer {
+            waits.extend(gpu.waits());
+        }
+        if open_menu && waits.is_empty() {
+            open_menu = false;
+            match tray.menu(&cfg).unwrap_or(0) {
+                EXIT => return panel.flush(&cfg, path.as_deref(), true),
+                TOGGLE => EVENTS.set(Events {
+                    toggle: true,
+                    ..EVENTS.get()
+                }),
+                SETTINGS => EVENTS.set(Events {
+                    settings: true,
+                    ..EVENTS.get()
+                }),
+                id if (SELECT..SELECT + Kind::ALL.len()).contains(&id) => {
+                    panel.select_from_tray(Kind::ALL[id - SELECT])
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let timeout = if waits.is_empty() { INFINITE } else { 1000 };
+        let status = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&waits), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        match status {
+            WAIT_FAILED | WAIT_TIMEOUT => {
+                renderer = None;
+                EVENTS.set(Events {
+                    rebuild: true,
+                    ..EVENTS.get()
+                });
+                signaled = None;
+            }
+            _ => signaled = waits.get(status.0 as usize).copied(),
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    unsafe {
+        let mutex = CreateMutexW(None, false, w!("Local\\CursorFlow.Instance"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(mutex)?;
+            return Ok(());
+        }
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        renderer::register(instance)?;
+        let owner = owner(instance)?;
+        let result = run(instance, owner.0);
+        drop(owner);
+        CloseHandle(mutex)?;
+        result
+    }
+}

@@ -1,0 +1,421 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[repr(usize)]
+pub enum Kind {
+    #[default]
+    Flow,
+    Silk,
+    Aurora,
+    Comet,
+    Ink,
+}
+
+impl Kind {
+    pub const ALL: [Self; 5] = [Self::Flow, Self::Silk, Self::Aurora, Self::Comet, Self::Ink];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Flow => "Flow",
+            Self::Silk => "Silk",
+            Self::Aurora => "Aurora",
+            Self::Comet => "Comet",
+            Self::Ink => "Ink",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Flow => "すっと消える一筋の光",
+            Self::Silk => "織り重なる光の糸",
+            Self::Aurora => "色が移ろう光のカーテン",
+            Self::Comet => "星の粒をまとう彗星",
+            Self::Ink => "筆圧を感じるひと筆",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Color {
+    #[default]
+    Original,
+    System,
+    Fixed([u8; 3]),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Preset {
+    pub kind: Kind,
+    pub style: crate::effects::Style,
+    pub trail: TrailConfig,
+    pub shake: ShakeConfig,
+    accent: Option<[u8; 3]>,
+    // 編集中の設定は trail のみ。ここには非選択の設定を保持する。
+    others: BTreeMap<Kind, TrailConfig>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Saved {
+    kind: Kind,
+    profiles: BTreeMap<Kind, TrailConfig>,
+    shake: ShakeConfig,
+    // 旧版の軌跡設定を初回読み込みで Flow に引き継ぐ。
+    #[serde(skip_serializing)]
+    trail: Option<TrailConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TrailConfig {
+    color: Color,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_fixed: Option<[u8; 3]>,
+    #[serde(skip)]
+    pub enabled: bool,
+    pub lifetime: f32,
+    pub half_width: f32,
+    pub smoothing: f32,
+}
+
+impl Default for TrailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            color: Color::Original,
+            last_fixed: None,
+            lifetime: 0.245,
+            half_width: 10.5,
+            smoothing: 0.7,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ShakeConfig {
+    pub threshold: f32,
+    #[serde(skip)]
+    pub window: f32,
+    pub min_span: f32,
+    #[serde(skip)]
+    pub min_ratio: f32,
+    #[serde(skip)]
+    pub attack: f32,
+    #[serde(skip)]
+    pub release: f32,
+    pub dim: f32,
+}
+
+impl Default for ShakeConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 2800.,
+            window: 0.45,
+            min_span: 260.,
+            min_ratio: 2.2,
+            attack: 0.034,
+            release: 0.40,
+            dim: 0.31,
+        }
+    }
+}
+
+pub struct Slider {
+    pub title: &'static str,
+    pub min: i32,
+    pub max: i32,
+    pub units: f32,
+    pub suffix: &'static str,
+    pub digits: usize,
+    pub field: fn(&mut Preset) -> &mut f32,
+}
+
+pub const SLIDERS: [Slider; 6] = [
+    Slider {
+        title: "必要な移動距離",
+        min: 1000,
+        max: 6000,
+        units: 1.,
+        suffix: " px",
+        digits: 0,
+        field: |p| &mut p.shake.threshold,
+    },
+    Slider {
+        title: "最小の振り幅",
+        min: 150,
+        max: 3000,
+        units: 1.,
+        suffix: " px",
+        digits: 0,
+        field: |p| &mut p.shake.min_span,
+    },
+    Slider {
+        title: "滑らかさ",
+        min: 0,
+        max: 100,
+        units: 100.,
+        suffix: "%",
+        digits: 0,
+        field: |p| &mut p.trail.smoothing,
+    },
+    Slider {
+        title: "光の太さ",
+        min: 30,
+        max: 180,
+        units: 10.,
+        suffix: " px",
+        digits: 1,
+        field: |p| &mut p.trail.half_width,
+    },
+    Slider {
+        title: "光が残る時間",
+        min: 120,
+        max: 500,
+        units: 1000.,
+        suffix: " 秒",
+        digits: 3,
+        field: |p| &mut p.trail.lifetime,
+    },
+    Slider {
+        title: "周囲の暗さ",
+        min: 0,
+        max: 50,
+        units: 100.,
+        suffix: "%",
+        digits: 0,
+        field: |p| &mut p.shake.dim,
+    },
+];
+
+impl Slider {
+    pub fn position(&self, cfg: &mut Preset) -> i32 {
+        (*(self.field)(cfg) * self.units).round() as i32
+    }
+    pub fn set(&self, cfg: &mut Preset, position: i32) {
+        *(self.field)(cfg) = position.clamp(self.min, self.max) as f32 / self.units;
+    }
+    pub fn label(&self, position: i32) -> String {
+        let value = if self.digits == 0 {
+            position as f32
+        } else {
+            position as f32 / self.units
+        };
+        format!("{:.*}{}", self.digits, value, self.suffix)
+    }
+}
+
+impl Preset {
+    pub fn path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("CursorFlow/config.json"))
+    }
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let saved: Saved = serde_json::from_slice(&fs::read(path)?)?;
+        let mut cfg = Self {
+            kind: saved.kind,
+            others: saved.profiles,
+            shake: saved.shake,
+            ..Self::default()
+        };
+        if let Some(old) = saved.trail {
+            cfg.others.entry(Kind::Flow).or_insert(old);
+        }
+        cfg.trail = cfg.others.remove(&cfg.kind).unwrap_or_default();
+        let selected = cfg.kind;
+        for kind in Kind::ALL {
+            cfg.select(kind);
+            for slider in SLIDERS {
+                let pos = slider.position(&mut cfg);
+                slider.set(&mut cfg, pos);
+            }
+        }
+        cfg.select(selected);
+        cfg.refresh_style();
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut profiles = self.others.clone();
+        profiles.insert(self.kind, self.trail.clone());
+        let saved = Saved {
+            kind: self.kind,
+            profiles,
+            shake: self.shake.clone(),
+            trail: None,
+        };
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
+        fs::rename(tmp, path)
+    }
+
+    pub fn select(&mut self, kind: Kind) {
+        if self.kind == kind {
+            return;
+        }
+        let enabled = self.trail.enabled;
+        let next = self.others.remove(&kind).unwrap_or_else(|| TrailConfig {
+            color: Color::Original,
+            last_fixed: None,
+            ..self.trail.clone()
+        });
+        self.others
+            .insert(self.kind, std::mem::replace(&mut self.trail, next));
+        self.trail.enabled = enabled;
+        self.kind = kind;
+        self.refresh_style();
+    }
+
+    pub fn color(&self) -> Color {
+        self.trail.color
+    }
+
+    pub fn rgb(&self) -> [u8; 3] {
+        self.style.core.map(|v| (v * 255.).round() as u8)
+    }
+
+    pub fn set_color(&mut self, color: Color) {
+        if let Color::Fixed(rgb) = self.trail.color {
+            self.trail.last_fixed = Some(rgb);
+        }
+        if matches!(color, Color::Fixed(_)) {
+            self.trail.last_fixed = None;
+        }
+        self.trail.color = color;
+        self.refresh_style();
+    }
+
+    pub fn fixed_rgb(&self) -> Option<[u8; 3]> {
+        match self.trail.color {
+            Color::Fixed(rgb) => Some(rgb),
+            _ => self.trail.last_fixed,
+        }
+    }
+
+    pub fn set_accent(&mut self, accent: [u8; 3]) -> bool {
+        if self.accent == Some(accent) {
+            return false;
+        }
+        self.accent = Some(accent);
+        self.refresh_style();
+        true
+    }
+
+    fn refresh_style(&mut self) {
+        let rgb = match self.trail.color {
+            Color::Original => None,
+            Color::System => self.accent,
+            Color::Fixed(rgb) => Some(rgb),
+        };
+        self.style = crate::effects::Style::for_kind(self.kind, rgb);
+    }
+
+    pub fn reset_trail(&mut self) {
+        self.trail = TrailConfig {
+            enabled: self.trail.enabled,
+            ..Default::default()
+        };
+        self.refresh_style();
+    }
+
+    pub fn reset_shake(&mut self) {
+        self.shake = ShakeConfig::default();
+    }
+}
+
+#[test]
+fn aurora_always_pairs_the_selected_hue_with_another_hue() {
+    let mut cfg = Preset::default();
+    cfg.select(Kind::Aurora);
+    let original = cfg.style.edge;
+    for rgb in [
+        [0, 120, 212],
+        [255, 77, 128],
+        [254, 188, 16],
+        [121, 230, 170],
+    ] {
+        cfg.set_accent(rgb);
+        for mode in [Color::Fixed(rgb), Color::System] {
+            cfg.set_color(mode);
+            assert_eq!(cfg.rgb(), rgb);
+            let [r, g, b] = cfg.style.core;
+            let [u, v, w] = cfg.style.edge;
+            // 同じ色を単に暗くした場合、2色の外積はゼロになる。
+            assert!((r * v - g * u).abs() + (r * w - b * u).abs() + (g * w - b * v).abs() > 0.25);
+        }
+    }
+    cfg.set_color(Color::Original);
+    assert_eq!(cfg.style.edge, original);
+}
+
+#[test]
+fn legacy_flow_and_individual_colors_survive_switches_and_restart() {
+    let path =
+        std::env::temp_dir().join(format!("CursorFlow-{}-profiles.json", std::process::id()));
+    fs::write(&path,br#"{"trail":{"lifetime":0.3,"half_width":10.2,"smoothing":0.8},"shake":{"threshold":5000,"min_span":1500,"dim":0.3}}"#).unwrap();
+    let mut cfg = Preset::load(&path).unwrap();
+    assert_eq!(cfg.kind, Kind::Flow);
+    assert!(cfg.trail.enabled);
+    assert_eq!(cfg.color(), Color::Original);
+    cfg.trail.enabled = false;
+    cfg.select(Kind::Silk);
+    assert!(!cfg.trail.enabled);
+    cfg.trail.half_width = 16.;
+    cfg.set_color(Color::Fixed([8, 115, 199]));
+    cfg.select(Kind::Ink);
+    cfg.set_color(Color::Fixed([81, 84, 98]));
+    cfg.set_color(Color::System);
+    cfg.set_accent([123, 0, 32]);
+    assert_eq!(cfg.rgb(), [123, 0, 32]);
+    cfg.save(&path).unwrap();
+    let mut loaded = Preset::load(&path).unwrap();
+    assert!(loaded.trail.enabled);
+    assert_eq!(loaded.kind, Kind::Ink);
+    assert_eq!(loaded.color(), Color::System);
+    loaded.set_accent([65, 32, 105]);
+    assert_eq!(loaded.rgb(), [65, 32, 105]);
+    assert_eq!(loaded.fixed_rgb(), Some([81, 84, 98]));
+    loaded.select(Kind::Silk);
+    assert_eq!(loaded.trail.half_width, 16.);
+    loaded.set_accent([4, 18, 3]);
+    assert_eq!(loaded.rgb(), [8, 115, 199]);
+    loaded.reset_trail();
+    loaded.select(Kind::Flow);
+    assert_eq!(loaded.trail.half_width, 10.2);
+    assert_eq!(loaded.trail.smoothing, 0.8);
+    assert_eq!(loaded.trail.lifetime, 0.3);
+    assert_eq!(loaded.shake.min_span, 1500.);
+    assert_eq!(loaded.shake.threshold, 5000.);
+    assert_eq!(loaded.shake.dim, 0.3);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn settings_round_trip_clamp_and_restore_defaults() {
+    let path = std::env::temp_dir().join(format!("CursorFlow-{}-test.json", std::process::id()));
+    let mut cfg = Preset::default();
+    cfg.trail.enabled = false;
+    for s in SLIDERS {
+        s.set(&mut cfg, s.max);
+    }
+    cfg.save(&path).unwrap();
+    let mut loaded = Preset::load(&path).unwrap();
+    assert!(loaded.trail.enabled);
+    for s in SLIDERS {
+        assert_eq!(s.position(&mut loaded), s.max);
+    }
+    fs::write(&path, br#"{"shake":{"threshold":-3}}"#).unwrap();
+    let loaded = Preset::load(&path).unwrap();
+    assert_eq!(loaded.shake.threshold, 1000.);
+    assert_eq!(loaded.shake.min_span, 260.);
+    Preset::default().save(&path).unwrap();
+    assert_eq!(Preset::load(&path).unwrap().shake.threshold, 2800.);
+    fs::remove_file(path).unwrap();
+}
