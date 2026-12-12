@@ -1,5 +1,6 @@
 mod particles;
 mod preview;
+mod viewport;
 use crate::{
     effects::{EffectFrame, Knot, comet::Spark},
     limits::{GROUP_SIZE, MAX_SEGMENTS},
@@ -82,6 +83,8 @@ impl Drop for SurfaceWindow {
 
 struct Screen {
     bounds: RECT,
+    size: RECT,
+    placement: viewport::Placement,
     scale: f32,
     previous: Option<RECT>,
     initialized: bool,
@@ -89,7 +92,7 @@ struct Screen {
     ready: bool,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
-    view: ID3D11RenderTargetView,
+    view: Option<ID3D11RenderTargetView>,
     swap: IDXGISwapChain2,
     wait: HANDLE,
     window: SurfaceWindow,
@@ -135,9 +138,14 @@ impl Screen {
             )?);
             SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA)?;
             let scale = GetDpiForWindow(window.0) as f32 / 96.;
+            let size = viewport::compact(RECT {
+                right: width,
+                bottom: height,
+                ..Default::default()
+            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width as u32,
-                Height: height as u32,
+                Width: size.right as u32,
+                Height: size.bottom as u32,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -160,6 +168,9 @@ impl Screen {
             device.CreateRenderTargetView(&texture, None, Some(&mut view))?;
             let target = comp.CreateTargetForHwnd(window.0, true)?;
             let visual = comp.CreateVisual()?;
+            visual.SetBitmapInterpolationMode(
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            )?;
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
             let wait = swap.GetFrameLatencyWaitableObject();
@@ -168,6 +179,8 @@ impl Screen {
             }
             Ok(Self {
                 bounds: rect,
+                placement: Default::default(),
+                size,
                 scale,
                 previous: None,
                 initialized: false,
@@ -175,7 +188,7 @@ impl Screen {
                 ready: false,
                 _target: target,
                 _visual: visual,
-                view: view.unwrap(),
+                view,
                 swap,
                 wait,
                 window,
@@ -287,7 +300,7 @@ impl Constants {
         let mut c = Self::new(knots);
         let style = frame.style;
         c.hot = style.hot;
-        c.frame[1] = [frame.center.0, frame.center.1, frame.scale, frame.energy];
+        c.frame[1] = [0., 0., frame.scale, frame.energy];
         c.frame[2] = [
             frame.dim,
             frame.kind as usize as f32,
@@ -318,7 +331,7 @@ struct Pipeline {
     context: ID3D11DeviceContext,
     clear: Option<ID3D11DeviceContext1>,
     ribbon_vs: ID3D11VertexShader,
-    ribbon_ps: ID3D11PixelShader,
+    ribbon_ps: [ID3D11PixelShader; crate::config::Kind::ALL.len()],
     screen_vs: ID3D11VertexShader,
     screen_ps: ID3D11PixelShader,
     blend: ID3D11BlendState,
@@ -357,15 +370,21 @@ impl Pipeline {
                 None
             };
 
-            let (mut ribbon_vs, mut ribbon_ps, mut screen_vs, mut screen_ps) =
-                (None, None, None, None);
+            let (mut ribbon_vs, mut screen_vs, mut screen_ps) = (None, None, None);
             let vs = include_bytes!(concat!(env!("OUT_DIR"), "/ribbonVS"));
             device.CreateVertexShader(vs, None, Some(&mut ribbon_vs))?;
-            device.CreatePixelShader(
-                include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS")),
-                None,
-                Some(&mut ribbon_ps),
-            )?;
+            let pixel = |bytes: &[u8]| -> Result<ID3D11PixelShader> {
+                let mut shader = None;
+                device.CreatePixelShader(bytes, None, Some(&mut shader))?;
+                Ok(shader.unwrap())
+            };
+            let ribbon_ps = [
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS0")))?,
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS1")))?,
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS2")))?,
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS3")))?,
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS4")))?,
+            ];
             device.CreateVertexShader(
                 include_bytes!(concat!(env!("OUT_DIR"), "/screenVS")),
                 None,
@@ -420,7 +439,7 @@ impl Pipeline {
                 context,
                 clear,
                 ribbon_vs: ribbon_vs.unwrap(),
-                ribbon_ps: ribbon_ps.unwrap(),
+                ribbon_ps,
                 screen_vs: screen_vs.unwrap(),
                 screen_ps: screen_ps.unwrap(),
                 blend: blend.unwrap(),
@@ -441,6 +460,9 @@ impl Pipeline {
             let ctx = &self.context;
             ctx.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                // 全画面と同じ頂点座標・補間を維持し、描画先だけを整数画素でずらす。
+                TopLeftX: -frame.frame[1][0],
+                TopLeftY: -frame.frame[1][1],
                 Width: full.right as f32,
                 Height: full.bottom as f32,
                 MaxDepth: 1.,
@@ -489,7 +511,7 @@ impl Pipeline {
             }
             if trail {
                 ctx.VSSetShader(&self.ribbon_vs, None);
-                ctx.PSSetShader(&self.ribbon_ps, None);
+                ctx.PSSetShader(&self.ribbon_ps[frame.frame[2][1] as usize], None);
                 let groups = (frame.frame[4][3] as usize).div_ceil(GROUP_SIZE);
                 ctx.Draw(6 * groups as u32, 0);
             }
@@ -601,6 +623,22 @@ impl Renderer {
         self.screens.iter().filter(|s| s.pending).map(|s| s.wait)
     }
 
+    pub fn expanded(&self) -> bool {
+        self.screens
+            .iter()
+            .any(|s| s.size != viewport::compact(s.full()))
+    }
+
+    pub fn trim_idle(&mut self) -> Result<()> {
+        for s in &mut self.screens {
+            let compact = viewport::compact(s.full());
+            if s.previous.is_none() && !s.pending && s.size != compact {
+                s.resize(&self.pipeline, compact)?;
+            }
+        }
+        Ok(())
+    }
+
     // 全画面化で描画待ちの通知が止まっても、前のフレームを残さずその場で隠す。
     pub fn suspend(&mut self, signaled: Option<HANDLE>) {
         for s in &mut self.screens {
@@ -652,10 +690,10 @@ impl Renderer {
             } else {
                 trail.into_iter().chain(stars).reduce(union)
             };
-            let Some(mut dirty) = s.previous.into_iter().chain(next).reduce(union) else {
+            if next.is_none() && s.previous.is_none() {
                 s.pending = false;
                 continue;
-            };
+            }
             // 待機で消費したシグナルを二度待たず、他の画面はブロックせずに調べる。
             if !s.ready {
                 match unsafe { WaitForSingleObject(s.wait, 0) } {
@@ -667,15 +705,26 @@ impl Renderer {
                     _ => return Err(Error::from_thread()),
                 }
             }
-            if !s.initialized {
-                dirty = full;
+            let shade_only = frame.locating && frame.dim > 0. && stars.is_none() && trail.is_none();
+            if let Some(area) = next {
+                s.place(&self.pipeline, area, shade_only, stars.is_some())?;
             }
+            let (x, y) = s.placement.offset();
+            constants.frame[1][0] = x as f32;
+            constants.frame[1][1] = y as f32;
+            // 前回の消去領域も今回の更新領域も、画面座標からバッファ座標に変換済み。
+            let next = next.map(|area| s.placement.local(area, s.size));
+            let dirty = if s.initialized {
+                s.previous.into_iter().chain(next).reduce(union).unwrap()
+            } else {
+                s.size
+            };
             constants.quad = trail.map_or([0.; 4], |r| {
                 [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32]
             });
             self.pipeline.draw(
-                &s.view,
-                full,
+                s.view.as_ref().unwrap(),
+                if shade_only { s.size } else { full },
                 dirty,
                 &constants,
                 if stars.is_some() { sparks } else { &[] },

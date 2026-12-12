@@ -32,7 +32,7 @@ fn shake_only_dims_the_background_even_when_stopping() -> Result<()> {
     c.frame[0] = [0., 0., 1. / 720., 1. / 32.];
     c.frame[2][0] = 0.30;
     for energy in [0., 0.1, 0.5, 1., 0.2, 0.] {
-        c.frame[1] = [360., 16., 1., energy];
+        c.frame[1] = [0., 0., 1., energy];
         let data = pixels(&gpu, &c, 720, 32)?;
         assert!(
             data.as_chunks::<4>()
@@ -213,6 +213,79 @@ fn gpu_stroke_stays_inside_taper_and_never_accumulates() -> Result<()> {
         eprintln!("{name}: {lit} lit, {outside} outside");
         assert!(lit > 150);
         assert_eq!(outside, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn translated_viewport_keeps_the_same_pixels() -> Result<()> {
+    let gpu = Pipeline::new()?;
+    let (w, h) = (1920, 1080);
+    let screen = RECT {
+        right: w as i32,
+        bottom: h as i32,
+        ..Default::default()
+    };
+    let region = RECT {
+        left: 1150,
+        right: 1750,
+        top: 507,
+        bottom: 921,
+    };
+    let mut cfg = Preset::default();
+    let mut emitter = crate::effects::comet::Comet::default();
+    let mut motion = Motion::default();
+    let mut knots = Vec::new();
+    cfg.select(crate::config::Kind::Comet);
+    for i in 0..=220 {
+        let t = i as f64 * 0.001;
+        let p = Point(
+            -678. + i as f32 * 1.63,
+            717. + 100. * (i as f32 * 0.03).sin(),
+        );
+        motion.push(p, t, 1., &cfg);
+        emitter.push(p, t, 1., 0., &cfg);
+    }
+    let state = motion.frame(0.220, &cfg);
+    let stars = emitter.sample(0.220);
+    assert!(!stars.is_empty());
+    for kind in crate::config::Kind::ALL {
+        cfg.select(kind);
+        let effect = cfg.compose(&state, &mut knots);
+        let mut c = Constants::scene(&effect, &knots);
+        c.frame[0] = [-1920., 0., 1. / w as f32, 1. / h as f32];
+        c.quad = [0., 0., w as f32, h as f32];
+        let sparks = if kind == crate::config::Kind::Comet {
+            stars
+        } else {
+            &[]
+        };
+        let full = preview::readback(&gpu, &c, w, h, sparks)?;
+        let layout = viewport::Placement::default().choose(
+            screen,
+            viewport::compact(screen),
+            region,
+            false,
+            !sparks.is_empty(),
+        );
+        assert_eq!(layout.is_none(), !sparks.is_empty());
+        let (x, y) = layout.unwrap_or_default().offset();
+        let (x, y) = (x as usize, y as usize);
+        assert_eq!(x > 0 && y > 0, sparks.is_empty());
+        c.frame[1][0] = x as f32;
+        c.frame[1][1] = y as f32;
+        let moved = preview::readback(&gpu, &c, w, h, sparks)?;
+        let mut lit = 0;
+        for (row, line) in full.chunks_exact(w as usize * 4).enumerate().skip(y) {
+            let offset = (row - y) * w as usize * 4;
+            let expected = &line[x * 4..];
+            lit += expected.iter().filter(|&&v| v > 0).count();
+            assert!(
+                expected == &moved[offset..offset + expected.len()],
+                "{kind:?}, y={row}"
+            );
+        }
+        assert!(lit > 100);
     }
     Ok(())
 }

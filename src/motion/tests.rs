@@ -193,6 +193,28 @@ fn wide_reversals_and_circles_build_sustain_and_release() {
 }
 
 #[test]
+fn meter_forgets_old_extremes_even_when_input_stops() {
+    let mut m = Motion::default();
+    let cfg = Preset::default();
+    // 1kHzで判定窓を何度も通過し、先頭と末尾の区間が途中で切れる状態を作る。
+    for i in 0..=2000 {
+        let x = if i == 1700 { 2800. } else { i as f32 };
+        m.push(Point(x, 0.), i as f64 / 1000., 1., &cfg);
+    }
+    // 低速でシェイクが発動しなくても、メーターには全区間の値が必要。
+    let before = m.meter(2.1495, &cfg);
+    assert!(!before.locating);
+    assert_eq!(before.span, 1099.);
+    assert_eq!(before.distance, 1398.);
+    let after = m.meter(2.1505, &cfg);
+    assert_eq!(after.span, 299.);
+    assert_eq!(after.distance, 299.);
+    assert_eq!(m.meter(2.451, &cfg).span, 0.);
+    m.push(Point(3000., 0.), 2.5, 1., &cfg);
+    assert_eq!(m.meter(2.5, &cfg).distance, 0.);
+}
+
+#[test]
 fn sensitivity_changes_distance_gate() {
     let levels = [6000., 2800., 1000.].map(|threshold| {
         let mut cfg = Preset::default();

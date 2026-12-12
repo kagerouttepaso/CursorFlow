@@ -1,8 +1,8 @@
 cbuffer Frame : register(b0) {
     float2 origin, inverseSize;
-    float2 cursor;
+    float2 viewportOffset;
     float scale, energy;
-    float dim, kind, charge, detail;
+    float dim, presetIndex, charge, detail;
     float3 ice; float opacity;
     float3 blue; float segments;
     float3 hot; float padding;
@@ -13,22 +13,43 @@ cbuffer Frame : register(b0) {
 
 // 帯を区間群ごとの矩形で描き、大円の内側や斜め移動時の広い空白を除外する。
 float4 ribbonVS(uint id : SV_VertexID, out nointerpolation uint group : TEXCOORD0,
-                out nointerpolation uint mask : TEXCOORD1) : SV_Position {
+                out nointerpolation uint mask : TEXCOORD1,
+                out float2 clipDistance : SV_ClipDistance) : SV_Position {
     group = id / 6;
     id %= 6;
     uint corner = id - (id >= 3 ? 1 : 0);
     if (id == 4) corner = 1;
     if (id == 5) corner = 3;
-    // 画素ごとに全区間群を調べないよう、重なる可能性のある群を先に絞る。
+    // 帯の法線に各節の発光半径を投影し、斜め移動で矩形の隅に残る空白を切る。
+    // 中心と半径は線形補間。節の両端を覆えば、その間の光も全て収まる。
+    uint first = group * GROUP_SIZE;
+    float2 tangent = knots[min(first+GROUP_SIZE,(uint)segments)].xy - knots[first].xy;
+    float2 normal = float2(-tangent.y,tangent.x)*rsqrt(max(dot(tangent,tangent),1e-6));
+    float2 interval = -1e30;
+    [unroll] for (uint k = 0; k <= GROUP_SIZE; ++k) {
+        float4 pt = knots[min(first+k,(uint)segments)];
+        interval = max(interval,dot(pt.xy,normal)*float2(-1,1) + pt.w + 1);
+    }
     float4 b = bounds[group];
     mask = 0;
     [loop] for (uint i = 0; i * GROUP_SIZE < (uint)segments; ++i) {
         float4 other = bounds[i];
-        if (all(b.xy <= other.zw) && all(b.zw >= other.xy)) mask |= 1u << i;
+        if (all(b.xy <= other.zw) && all(b.zw >= other.xy)) {
+            mask |= 1u << i;
+            // 最初の矩形が後続の光も描くので、後続との重なりは必ず残す。
+            if (i > group) {
+                float2 lo = max(b.xy,other.xy), hi = min(b.zw,other.zw);
+                float2 mid = (lo+hi)*.5;
+                float halfWidth = .5*dot(hi-lo,abs(normal));
+                interval = max(interval,dot(mid,normal)*float2(-1,1) + halfWidth + 1);
+            }
+        }
     }
     float2 lo = max(floor(b.xy - origin),box.xy);
     float2 hi = max(lo,min(ceil(b.zw - origin),box.zw));
-    float2 xy = lerp(lo,hi,float2(corner & 1,corner >> 1)) * inverseSize;
+    float2 xy = lerp(lo,hi,float2(corner & 1,corner >> 1));
+    clipDistance = interval - dot(xy + origin,normal)*float2(-1,1);
+    xy *= inverseSize;
     return float4(xy * float2(2,-2) + float2(-1,1),0,1);
 }
 
@@ -79,6 +100,12 @@ float4 sparkPS(SparkVertex v) : SV_Target {
     return float4(tint*alpha,alpha);
 }
 
+// 定数にして他のプリセットの分岐や、Flow では不要な交差判定をコンパイル時に除く。
+#ifndef RIBBON_KIND
+#define RIBBON_KIND 0
+#endif
+static const uint kind = RIBBON_KIND;
+
 float4 shadeTrail(float best, float u, float across, float widthPx) {
     float r2 = saturate(1-best);
     float glow = exp2((-6.7+3.6*energy)*r2)*smoothstep(0,0.4,best);
@@ -96,7 +123,7 @@ float4 shadeTrail(float best, float u, float across, float widthPx) {
         // 幅のある装飾も先端で尖らせず、軸方向へはみ出す分だけを減衰させる。
         float cap = u < .0001 ? exp2(-20*max(0,r2-d*d)) : 1;
         float taper = 1-smoothstep(.48,1,u);
-        [branch] if (kind == 1) {
+        if (kind == 1) {
             // Silk：二色の細い糸が緩やかにより合う。交点の白飛びを避ける。
             float twist = (.47+.11*energy)*sin(11*u)*smoothstep(0,.15,u);
             // 細い尾にも画素幅を確保し、そのぶん濃度を落として点滅を抑える。
@@ -150,7 +177,7 @@ float4 shadeTrail(float best, float u, float across, float widthPx) {
 
 float4 ribbonPS(float4 pos : SV_Position, nointerpolation uint group : TEXCOORD0,
                 nointerpolation uint mask : TEXCOORD1) : SV_Target {
-    float2 p = pos.xy + origin;
+    float2 p = pos.xy + origin + viewportOffset;
     float4 own = bounds[group];
     if (any(p < own.xy) || any(p > own.zw)) discard;
     float best = 0, u = 0, across = 0, widthPx=0;
@@ -165,7 +192,7 @@ float4 ribbonPS(float4 pos : SV_Position, nointerpolation uint group : TEXCOORD0
         float4 b = bounds[candidate];
         [branch] if (all(p >= b.xy) && all(p <= b.zw)) {
             // 画素を含む最初の矩形だけが全候補を評価し、交差部分の二重合成を防ぐ。
-            if (candidate < group) discard;
+            [branch] if (candidate < group) return 0;
             uint start = candidate * GROUP_SIZE;
             float4 a = knots[start];
             [loop] for (uint i = start+1; i <= min(start+GROUP_SIZE,(uint)segments); ++i) {
@@ -174,7 +201,8 @@ float4 ribbonPS(float4 pos : SV_Position, nointerpolation uint group : TEXCOORD0
                 float t = saturate(dot(p-a.xy,v)/max(dot(v,v),1e-6));
                 float4 q = lerp(a,end,t);
                 float2 offset = p-q.xy;
-                float r2 = dot(offset,offset)/(q.w*q.w);
+                // プリセット別に最適化しても距離の積和の順番を保ち、丸めの差を防ぐ。
+                float r2 = mad(offset.x,offset.x,offset.y*offset.y)/(q.w*q.w);
                 // 正規化距離の二乗に末尾の減衰を含め、勝つ線分が変わる所でも輝度を連続にする。
                 float u2 = q.z*q.z;
                 float fade = u2*u2*u2 * (0.35 + 0.65*u2*u2);
@@ -198,6 +226,7 @@ float4 ribbonPS(float4 pos : SV_Position, nointerpolation uint group : TEXCOORD0
             }
         }
     }
+    [branch] if (best <= 0) return 0;
     // 乗算済みの各成分の最大値を一度だけ合成し、重なった分の白飛びを防ぐ。
     return max(layers,shadeTrail(best,u,across,widthPx));
 }

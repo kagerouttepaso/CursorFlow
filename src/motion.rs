@@ -86,12 +86,43 @@ impl Envelope {
 
 #[derive(Default)]
 struct Shake {
-    path: VecDeque<Sample>,
+    path: VecDeque<ShakeSample>,
+    bounds: VecDeque<Bounds>,
     build: Envelope,
     focus: Envelope,
     evaluated_at: f64,
     triggered: Meter,
 }
+
+// 振り幅の計算用に連続する入力を最大32点ずつまとめる。
+struct Bounds {
+    low: Point,
+    high: Point,
+    count: usize,
+}
+impl Bounds {
+    fn new(p: Point) -> Self {
+        Self {
+            low: p,
+            high: p,
+            count: 1,
+        }
+    }
+    fn extend(&mut self, low: Point, high: Point) {
+        self.low.0 = self.low.0.min(low.0);
+        self.low.1 = self.low.1.min(low.1);
+        self.high.0 = self.high.0.max(high.0);
+        self.high.1 = self.high.1.max(high.1);
+    }
+}
+
+struct ShakeSample {
+    p: Point,
+    t: f64,
+    // 次の入力までの距離。最新の点にはまだ次の点がない。
+    step: f32,
+}
+
 pub fn smooth(x: f32) -> f32 {
     let x = x.clamp(0., 1.);
     x * x * (3. - 2. * x)
@@ -101,49 +132,102 @@ impl Shake {
     // 0.25 秒の三角窓。折り返しの前後をならしつつ、判定用の全履歴より早く加減速を拾う。
     const HALF_WINDOW: f32 = 0.125;
 
-    fn measure(&self, now: f64, cfg: &ShakeConfig) -> Meter {
-        let start = now - f64::from(cfg.window);
-        let mut samples = self.path.iter().rev().take_while(|s| s.t >= start);
-        let Some(head) = samples.next() else {
-            return Meter::default();
-        };
-        let mut low = head.p;
-        let mut high = low;
-        let mut last = low;
-        let mut meter = Meter::default();
-        for s in samples {
-            let step = (last - s.p).len();
-            meter.distance += step;
-            if s.t >= now - 0.09 {
-                meter.recent += step;
-            }
-            let age = (now - s.t) as f32 / Self::HALF_WINDOW;
-            meter.pace += step * (1. - (age - 1.).abs()).max(0.);
-            low = Point(low.0.min(s.p.0), low.1.min(s.p.1));
-            high = Point(high.0.max(s.p.0), high.1.max(s.p.1));
-            last = s.p;
+    fn span(&self, begin: usize) -> f32 {
+        // 判定窓の始点を含む区間だけは、すでに失効した極値を使わないよう測り直す。
+        // 設定画面のメーターは最新の入力より後の時刻でも照会される。
+        let mut groups = self.bounds.iter();
+        let mut end = 0;
+        while end <= begin {
+            end += groups.next().unwrap().count;
         }
-        let span = high - low;
-        meter.span = span.0.max(span.1);
-        meter.displacement = (head.p - last).len();
-        meter
+        let mut total = Bounds::new(self.path[begin].p);
+        for s in self.path.range(begin + 1..end) {
+            total.extend(s.p, s.p);
+        }
+        for group in groups {
+            total.extend(group.low, group.high);
+        }
+        let d = total.high - total.low;
+        d.0.max(d.1)
     }
+
+    fn measure(&self, now: f64, cfg: &ShakeConfig, min_recent: f32) -> Option<Meter> {
+        let start = now - f64::from(cfg.window);
+        let head = self.path.back().filter(|s| s.t >= start)?;
+
+        let begin = if self.path[0].t >= start {
+            0
+        } else {
+            self.path.partition_point(|s| s.t < start)
+        };
+        // 通常の移動では直近90msの条件だけで判定を終えられる。メーターは常に全区間を測る。
+        let recent = self.path.partition_point(|s| s.t < now - 0.09).max(begin);
+        let mut meter = Meter {
+            recent: self.path.range(recent..).rev().fold(0., |a, s| a + s.step),
+            ..Meter::default()
+        };
+        if meter.recent / cfg.threshold < min_recent {
+            return None;
+        }
+        // 丸め誤差で発動時刻を変えないよう、距離は最新の区間から順番に足す。
+        meter.distance = self
+            .path
+            .range(begin..recent)
+            .rev()
+            .fold(meter.recent, |a, s| a + s.step);
+        let pace_start = now - f64::from(2. * Self::HALF_WINDOW);
+        meter.pace = self
+            .path
+            .range(begin..)
+            .rev()
+            .take_while(|s| s.t >= pace_start)
+            .fold(0., |a, s| {
+                let age = (now - s.t) as f32 / Self::HALF_WINDOW;
+                a + s.step * (1. - (age - 1.).abs()).max(0.)
+            });
+        meter.span = self.span(begin);
+        meter.displacement = (head.p - self.path[begin].p).len();
+        Some(meter)
+    }
+
     fn push(&mut self, delta: Point, now: f64, cfg: &ShakeConfig) {
         let start = now - f64::from(cfg.window);
         while self.path.front().is_some_and(|s| s.t < start) {
             self.path.pop_front();
+            let first = self.bounds.front_mut().unwrap();
+            first.count -= 1;
+            if first.count == 0 {
+                self.bounds.pop_front();
+            }
         }
-        let p = self.path.back().map_or(Point::default(), |s| s.p + delta);
-        self.path.push_back(Sample { p, t: now });
+        let p = self.path.back_mut().map_or(Point::default(), |s| {
+            let p = s.p + delta;
+            s.step = (p - s.p).len();
+            p
+        });
+        if let Some(group) = self.bounds.back_mut()
+            && group.count < 32
+        {
+            group.extend(p, p);
+            group.count += 1;
+        } else {
+            self.bounds.push_back(Bounds::new(p));
+        }
+        self.path.push_back(ShakeSample {
+            p,
+            t: now,
+            step: 0.,
+        });
         let dt = (now - self.evaluated_at) as f32;
         if dt < 0.002 {
             return;
         }
         self.evaluated_at = now;
-        let m = self.measure(now, cfg);
+        let Some(m) = self.measure(now, cfg, 0.14) else {
+            return;
+        };
         let effort = m.distance / cfg.threshold;
-        let recent = m.recent / cfg.threshold;
-        if m.span < cfg.min_span || recent < 0.14 || m.distance < cfg.min_ratio * m.displacement {
+        if m.span < cfg.min_span || m.distance < cfg.min_ratio * m.displacement {
             return;
         }
         // 大きく往復し始めたら帯だけに光を乗せる。位置表示には設定どおりの運動量が必要。
@@ -229,23 +313,33 @@ impl Ribbon {
     }
 
     fn at_delay(&self, delay: f32) -> Point {
-        let j = (self.index + HISTORY - delay as usize) % HISTORY;
-        self.history[j].lerp(self.history[(j + HISTORY - 1) % HISTORY], delay.fract())
+        // 遅延は非負で履歴の範囲内。補間の小数部にも添字の整数変換を使う。
+        let whole = delay as i32;
+        let j = (self.index + HISTORY - whole as usize) % HISTORY;
+        self.history[j].lerp(
+            self.history[(j + HISTORY - 1) % HISTORY],
+            delay - whole as f32,
+        )
     }
 
     // 前後の速度を広い時間幅で比べ、急な折り返しにだけ丸みを残す。
     // 角ごとの切り替えを避けるため、曲がり具合も同じ区間で平均する。
     fn corner(&self, delay: f32, strength: f32) -> Point {
-        let p = self.at_delay(delay);
         let step = 5. + 3. * strength;
-        let at = |n: f32| self.at_delay((delay + n * step).max(0.));
+        // 11か所で前後3点分ずつの向きを比べる。重複する補間と長さの計算を共有する。
+        let points: [Point; 17] =
+            std::array::from_fn(|i| self.at_delay((delay + (i as f32 - 8.) * step).max(0.)));
+        let p = points[8];
+        let legs: [(Point, f32); 14] = std::array::from_fn(|i| {
+            let v = points[i] - points[i + 3];
+            (v, v.len())
+        });
         let mut turn = 0.;
-        for i in -5..=5 {
-            let i = i as f32;
-            let pos = at(i);
-            let incoming = pos - at(i + 3.);
-            let outgoing = at(i - 3.) - pos;
-            let weight = incoming.len() * outgoing.len();
+        for i in 0..11 {
+            let (incoming, l1) = legs[i + 3];
+            let (outgoing, l2) = legs[i];
+            let i = i as f32 - 5.;
+            let weight = l1 * l2;
             // 静止付近の微小な揺れでは、向きが反転しても重みを滑らかにゼロへ近づける。
             turn += (weight - incoming.dot(outgoing)) / (weight + 1.) * (6. - i.abs());
         }
@@ -253,13 +347,14 @@ impl Ribbon {
         if blend == 0. {
             return p;
         }
-        let pair = |i: f32| {
-            let span = (i * step).min(delay);
-            self.at_delay(delay + span)
-                .lerp(self.at_delay(delay - span), 0.5)
+        let pair = |i: usize| {
+            let span = i as f32 * step;
+            if span <= delay {
+                return points[8 + i].lerp(points[8 - i], 0.5);
+            }
+            self.at_delay(delay + delay).lerp(self.at_delay(0.), 0.5)
         };
-        let rounded =
-            (p * 2. + pair(1.) * 4. + pair(2.) * 3. + pair(3.) * 2. + pair(4.)) * (1. / 12.);
+        let rounded = (p * 2. + pair(1) * 4. + pair(2) * 3. + pair(3) * 2. + pair(4)) * (1. / 12.);
         p.lerp(rounded, blend)
     }
 
@@ -344,7 +439,7 @@ impl Motion {
         if self.locating(now, cfg) {
             self.shake.triggered
         } else {
-            self.shake.measure(now, &cfg.shake)
+            self.shake.measure(now, &cfg.shake, 0.).unwrap_or_default()
         }
     }
 

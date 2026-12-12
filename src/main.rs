@@ -62,6 +62,8 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     unsafe {
         let mut events = EVENTS.get();
         match msg {
+            // 同じバッチでは移動を一度検出すれば十分。実際の座標列は OS からまとめて読む。
+            WM_INPUT if events.input => {}
             WM_INPUT => {
                 let mut input = RAWINPUT::default();
                 let mut bytes = size_of::<RAWINPUT>() as u32;
@@ -445,8 +447,15 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         .and_then(|p| Preset::load(p).ok())
         .unwrap_or_default();
     let mut panel = settings::Panel::default();
-    let accent = accent::Accent::watch(hwnd);
-    cfg.set_accent(accent.rgb());
+    // 標準色・固定色だけで使う場合、設定を開くまで WinRT の読み込みは不要。
+    let mut accent = None;
+    if cfg.color() == config::Color::System {
+        cfg.set_accent(
+            accent
+                .get_or_insert_with(|| accent::Accent::watch(hwnd))
+                .rgb(),
+        );
+    }
     let mut tray = Tray::new(hwnd, instance)?;
     let mut renderer = None::<Renderer>;
     let mut motion = Motion::default();
@@ -454,6 +463,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
     let mut knots = Vec::with_capacity(limits::MAX_SEGMENTS + 1);
     let mut input = Input::default();
     let mut waits = Vec::new();
+    let mut idle_since = None;
     let mut open_menu = false;
     let mut signaled = None;
     let mut fullscreen = fullscreen::Watch::new()?;
@@ -478,7 +488,9 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 return panel.flush(&cfg, path.as_deref(), true);
             }
             unsafe {
-                if !panel.dialog_message(&msg) {
+                if msg.message == WM_INPUT {
+                    DispatchMessageW(&msg);
+                } else if !panel.dialog_message(&msg) {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -527,18 +539,28 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
             comet = effects::comet::Comet::default();
             input = Input::default();
         }
-        let theme_changed = (e.accent || e.settings) && cfg.set_accent(accent.rgb());
-        if theme_changed && panel.visible() {
-            panel.sync_external(&mut cfg)?;
-        }
         let old_color = cfg.color();
         let old_kind = cfg.kind;
         let changed = panel.apply(&mut cfg, path.as_deref())?;
+        let theme_changed = if e.settings
+            || (changed && cfg.color() == config::Color::System && accent.is_none())
+        {
+            cfg.set_accent(
+                accent
+                    .get_or_insert_with(|| accent::Accent::watch(hwnd))
+                    .rgb(),
+            )
+        } else {
+            e.accent && accent.as_ref().is_some_and(|a| cfg.set_accent(a.rgb()))
+        };
+        if theme_changed && panel.visible() {
+            panel.sync_external(&mut cfg)?;
+        }
         if cfg.kind != old_kind {
             comet = effects::comet::Comet::default();
         }
         if (e.settings
-            || (panel.visible() && (theme_changed || changed && old_color != cfg.color())))
+            || ((theme_changed || changed && old_color != cfg.color()) && panel.visible()))
             && let Some(gpu) = &renderer
         {
             panel.set_previews(gpu.previews(&cfg).unwrap_or_default());
@@ -604,11 +626,37 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
             }
             continue;
         }
-        let timeout = if waits.is_empty() { INFINITE } else { 1000 };
+        // 大振りの直後には縮めず、描画が終わって5秒たった時に一度だけ解放する。
+        let timeout = if !waits.is_empty() {
+            idle_since = None;
+            1000
+        } else if renderer.as_ref().is_some_and(Renderer::expanded) {
+            let elapsed = idle_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_millis();
+            if elapsed >= 5000 {
+                if let Some(gpu) = &mut renderer
+                    && gpu.trim_idle().is_err()
+                {
+                    renderer = None;
+                    EVENTS.set(Events {
+                        rebuild: true,
+                        ..EVENTS.get()
+                    });
+                }
+                idle_since = None;
+                continue;
+            }
+            5000 - elapsed as u32
+        } else {
+            INFINITE
+        };
         let status = unsafe {
             MsgWaitForMultipleObjectsEx(Some(&waits), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
         match status {
+            WAIT_TIMEOUT if waits.is_empty() => continue,
             WAIT_FAILED | WAIT_TIMEOUT => {
                 renderer = None;
                 EVENTS.set(Events {

@@ -86,6 +86,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_CLOSE | WM_COMMAND if msg == WM_CLOSE || wp.0 == IDCANCEL.0 as usize => {
                 let _ = KillTimer(Some(hwnd), METER);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                paint::PREVIEWS.take();
             }
             WM_COMMAND if wp.0 >> 16 == BN_CLICKED as usize => COMMAND.set(wp.0),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),

@@ -56,4 +56,6 @@ pwsh -File ./scripts/build-release.ps1
 
 実行ファイルとインストーラーは `target/release` に生成されます。セットアップのビルド時は NSIS を取得して SHA-256 を検証し、`target` 内だけに展開します。本体のみ作る場合は `-AppOnly` を指定します。描画テストには実際の GPU が必要です。
 
-[依存ライブラリのライセンス](THIRD-PARTY-NOTICES.txt)
+描画時間を調べるには、`cargo test --locked --release gpu_draw_time -- --ignored --nocapture` を実行します。同じ形の軌跡を 40 回描き、GPU の処理時間の中央値と 95 パーセンタイルを表示します。マウス入力の処理やデスクトップに表示されるまでの時間は含みません。
+
+[リリース履歴](CHANGELOG.md) ・ [依存ライブラリのライセンス](THIRD-PARTY-NOTICES.txt)

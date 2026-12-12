@@ -73,20 +73,29 @@ END
     );
     println!("cargo:rustc-link-arg={}", resource.display());
     println!("cargo:rerun-if-changed=src/limits.rs");
+    let compile = |entry: &str, profile: &str, output: &str, kind: usize| {
+        let result = Command::new(&fxc)
+            .args(["/nologo", "/O3", "/WX", "/E", entry, "/T", profile, "/Fo"])
+            .arg(out.join(output))
+            .arg(format!("/DMAX_SEGMENTS={MAX_SEGMENTS}"))
+            .arg(format!("/DMAX_SPARKS={MAX_SPARKS}"))
+            .arg(format!("/DGROUP_SIZE={GROUP_SIZE}"))
+            .arg(format!("/DRIBBON_KIND={kind}"))
+            .arg("src/light.hlsl")
+            .status()
+            .expect("Windows SDK の fxc.exe が必要です。別の場所にある場合は FXC にフルパスを指定してください");
+        assert!(result.success(), "{output} のコンパイルに失敗しました");
+    };
     for (entry, profile) in [
         ("ribbonVS", "vs_5_0"),
-        ("ribbonPS", "ps_5_0"),
         ("sparkVS", "vs_5_0"),
         ("sparkPS", "ps_5_0"),
         ("screenVS", "vs_5_0"),
         ("screenPS", "ps_5_0"),
     ] {
-        let result=Command::new(&fxc).args(["/nologo","/O3","/WX","/E",entry,"/T",profile,"/Fo"])
-            .arg(out.join(entry))
-            .arg(format!("/DMAX_SEGMENTS={MAX_SEGMENTS}"))
-            .arg(format!("/DMAX_SPARKS={MAX_SPARKS}"))
-            .arg(format!("/DGROUP_SIZE={GROUP_SIZE}")).arg("src/light.hlsl").status()
-            .expect("Windows SDK の fxc.exe が必要です。別の場所にある場合は FXC にフルパスを指定してください");
-        assert!(result.success(), "{entry} のコンパイルに失敗しました");
+        compile(entry, profile, entry, 0);
+    }
+    for kind in 0..5 {
+        compile("ribbonPS", "ps_5_0", &format!("ribbonPS{kind}"), kind);
     }
 }

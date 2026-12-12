@@ -155,7 +155,7 @@ fn gpu_draw_time() -> Result<()> {
         let clip = if energy > 0. { full } else { r };
         c.quad = [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
         c.frame[0] = [0., 0., 1. / WIDTH as f32, 1. / HEIGHT as f32];
-        c.frame[1] = [knots[0].pos.0, knots[0].pos.1, 1., energy];
+        c.frame[1] = [0., 0., 1., energy];
         c.frame[2] = [0.31, 0., energy, 1.];
         c.frame[3] = [0.12, 0.91, 1., 1.];
         c.frame[4] = [0.015, 0.36, 0.96, count as f32];
