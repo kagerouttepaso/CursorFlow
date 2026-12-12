@@ -2,6 +2,7 @@ mod paint;
 use crate::{
     config::{Color, Kind, Preset, SLIDERS},
     motion::Meter,
+    startup,
 };
 use std::{
     cell::Cell,
@@ -15,7 +16,7 @@ use windows::{
         UI::{
             Controls::{Dialogs::*, *},
             HiDpi::*,
-            Input::KeyboardAndMouse::{SetFocus, VK_LEFT, VK_RETURN, VK_RIGHT},
+            Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_LEFT, VK_RETURN, VK_RIGHT},
             WindowsAndMessaging::*,
         },
     },
@@ -27,6 +28,7 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(
     WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0,
 );
 const RESET: usize = 100;
+const STARTUP: usize = 101;
 const TBM_GETPOS: u32 = WM_USER;
 const METER: usize = 1;
 
@@ -204,7 +206,8 @@ impl Panel {
             let bar = self.child(
                 TRACKBAR_CLASSW,
                 slider.title,
-                WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS | TBS_TRANSPARENTBKGND),
+                // 背景を親に描かせるとページの再表示時に溝とつまみまで消える。
+                WS_TABSTOP | WINDOW_STYLE(TBS_NOTICKS),
                 10 + i,
                 [x - 10, y + 24, col + 20, 26],
             )?;
@@ -310,14 +313,21 @@ impl Panel {
             cfg.shake.window,
             HOLD.as_secs()
         );
-        self.child(label, &instructions, plain, NOTE, [26, 265, 350, 46])?;
+        self.child(label, &instructions, plain, NOTE, [26, 262, 350, 44])?;
         for (i, title) in ["移動距離", "振り幅"].into_iter().enumerate() {
-            let y = 317 + i as i32 * 56;
+            let y = 308 + i as i32 * 50;
             self.child(label, title, plain, 0, [26, y, 85, 24])?;
             self.readings[i] = self.child(label, "", RIGHT, 0, [108, y, 270, 24])?;
             self.gauges[i] = self.child(label, "", OWNER_DRAW, GAUGE + i, [26, y + 29, 352, 7])?;
         }
-        self.outcome = self.child(label, "", plain, VALUE, [26, 432, 352, 56])?;
+        self.outcome = self.child(label, "", plain, VALUE, [26, 403, 352, 46])?;
+        self.child(
+            w!("BUTTON"),
+            "",
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            STARTUP,
+            [26, 450, 352, 30],
+        )?;
         self.sliders([
             (0, "短い距離で反応", "長い距離で反応"),
             (1, "小さく振る", "大きく振る"),
@@ -435,6 +445,9 @@ impl Panel {
     fn page(&mut self, common: bool) -> Result<()> {
         self.common = common;
         self.peak = None;
+        if common {
+            self.sync_startup()?;
+        }
         self.mark(LOCAL, (!common) as isize);
         self.mark(COMMON, common as isize);
         unsafe {
@@ -453,13 +466,37 @@ impl Panel {
             SetWindowTextW(
                 self.control(RESET),
                 if common {
-                    w!("共通設定を初期化")
+                    w!("シェイク設定を初期化")
                 } else {
                     w!("このプリセットを初期化")
                 },
             )?;
         }
         Ok(())
+    }
+
+    fn sync_startup(&self) -> Result<()> {
+        let checkbox = self.control(STARTUP);
+        let state = startup::enabled();
+        unsafe {
+            let _ = EnableWindow(checkbox, state.is_ok());
+            SendMessageW(
+                checkbox,
+                BM_SETCHECK,
+                Some(WPARAM(matches!(state, Ok(true)) as usize)),
+                None,
+            );
+            SetWindowTextW(
+                checkbox,
+                match state {
+                    Ok(_) => w!("Windows へのサインイン時に起動する"),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        w!("別の CursorFlow が自動起動に登録済みです")
+                    }
+                    Err(_) => w!("自動起動の設定を読み取れませんでした"),
+                },
+            )
+        }
     }
 
     pub fn visible(&self) -> bool {
@@ -487,6 +524,9 @@ impl Panel {
         }
         self.peak = None;
         self.sync_external(cfg)?;
+        if self.common {
+            self.sync_startup()?;
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(self.hwnd);
@@ -575,6 +615,21 @@ impl Panel {
 
     fn command(&mut self, id: usize, cfg: &mut Preset) -> Result<bool> {
         match id {
+            STARTUP => {
+                let checked =
+                    unsafe { SendMessageW(self.control(STARTUP), BM_GETCHECK, None, None) }.0
+                        == BST_CHECKED.0 as isize;
+                let message = match startup::set(checked) {
+                    Ok(()) if checked => w!("自動起動をオンにしました"),
+                    Ok(()) => w!("自動起動をオフにしました"),
+                    Err(_) => w!("自動起動の設定を変更できませんでした"),
+                };
+                self.sync_startup()?;
+                unsafe {
+                    SetWindowTextW(self.status, message)?;
+                }
+                return Ok(false);
+            }
             RESET => {
                 if self.common {
                     cfg.reset_shake()

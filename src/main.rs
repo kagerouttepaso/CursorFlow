@@ -8,6 +8,7 @@ mod limits;
 mod motion;
 mod renderer;
 mod settings;
+mod startup;
 
 use config::{Kind, Preset};
 use motion::{Motion, Point};
