@@ -41,27 +41,32 @@ pub(super) fn weave(knots: &mut [Knot], motion: &MotionFrame, width: f32, lifeti
         let span = 4.min(i).min(N - i);
         let ahead = path[i - span].pos;
         let behind = path[i + span].pos;
-        let chord = ahead - behind;
-        // 直進ではより合い、旋回では方向転換前の運動が残って外へ膨らむ。
-        // 接線が消える折り返しでも法線を反転させず、連続的に弱める。
-        let normal = Point(-chord.1, chord.0) * (1. / (chord.len() + 22. * motion.scale));
-        // 前後の長さが違うだけの減速を旋回に数えず、停止点を飛び越さない。
         let front = (ahead - k.pos).len();
         let back = (behind - k.pos).len();
         let travel = front + back;
-        let bow = k.pos - ahead.lerp(behind, front / travel.max(0.001));
-        let inertia = bow * (1. / (bow.len() + 22. * motion.scale));
         // 先端で束ね、後ろは糸が見えなくなるまで広げておく。
         let open = smooth(u / 0.16)
             * smooth((travel / motion.scale - 3.) / 20.)
             * smooth(front.min(back) / (6. * motion.scale));
+        // 先端や停止後に閉じた部分では、3本とも軌跡上に重なる。
+        if open == 0. {
+            return [Point::default(); 3];
+        }
+        // 接線が消える折り返しでも法線を反転させず、連続的に弱める。
+        let chord = ahead - behind;
+        let normal = Point(-chord.1, chord.0) * (1. / (chord.len() + 22. * motion.scale));
+        // 前後の長さが違うだけの減速を旋回に数えず、停止点を飛び越さない。
+        let bow = k.pos - ahead.lerp(behind, front / travel);
+        let bow_length = bow.len();
+        let inertia = bow * (1. / (bow_length + 22. * motion.scale));
         // 等速では3本が同じ風になびく。外側ほど少し遅れ、曲がった時だけ
         // 張りと慣性の差が開く。帯の長さに対して一定回数の撚りを入れない。
         let born = motion.time - f64::from(u * lifetime * 0.84);
         let speed = travel / (motion.scale * lifetime * 0.84 * (2 * span).max(1) as f32 / N as f32);
         let breeze = 0.32 + 0.68 * smooth((speed - 320.) / 1450.);
-        let bend = smooth(bow.len() / (11. * motion.scale));
+        let bend = smooth(bow_length / (11. * motion.scale));
         let spread = (0.44 + 0.48 * breeze) * (1. + 0.37 * flutter(born * 3.1, 804));
+        let twist = (born * 12.7 % std::f64::consts::TAU) as f32 + 1.25 * flutter(born * 3.6, 764);
         std::array::from_fn(|strand| {
             let s = strand as f32 - 1.;
             let drift = flutter((born - 0.034 * f64::from(s)) * 5.3, 321);
@@ -70,10 +75,7 @@ pub(super) fn weave(knots: &mut [Knot], motion: &MotionFrame, width: f32, lifeti
                 1321 + strand as u32 * 79,
             );
             let wind = (0.65 + 2.15 * u) * drift + (0.53 + 0.61 * breeze) * slack;
-            let angle = (born * 12.7 % std::f64::consts::TAU) as f32
-                + 1.25 * flutter(born * 3.6, 764)
-                + std::f32::consts::TAU / 3. * s
-                + 0.67 * slack;
+            let angle = twist + std::f32::consts::TAU / 3. * s + 0.67 * slack;
             let (side, depth) = angle.sin_cos();
             let across = wind + spread * (s + bend * (side * 1.18 - s)) + 0.5 * side;
             (normal * across + inertia * (2.75 * depth + 0.68 * slack)) * (width * open)

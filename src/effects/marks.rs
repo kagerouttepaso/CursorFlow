@@ -21,6 +21,18 @@ pub struct Marks {
     visible: Vec<Spark>,
 }
 
+enum Spray {
+    Flick {
+        aim: Point,
+        side: Point,
+    },
+    Curve {
+        heading: Point,
+        outward: Point,
+        flowing: f32,
+    },
+}
+
 struct Drop {
     born: f64,
     origin: Point,
@@ -68,22 +80,103 @@ impl Marks {
             Kind::Ink => {}
             _ => return,
         }
-        let Some((prev, t)) = self.last else {
-            self.last = Some((p, time));
+        let Some((speed, spray)) =
+            self.ink_release(p, time, scale, cfg.trail.enabled || power > 0.)
+        else {
             return;
         };
+        let force = smooth((speed - 440.) / 1750.);
+        let width = (cfg.trail.half_width / 10.5).sqrt();
+        let strength = if cfg.trail.enabled {
+            0.48 + 0.52 * force
+        } else {
+            power
+        };
+        let reach = scale * width * (21. + 0.024 * speed.min(4200.) + power * 34.);
+        match spray {
+            Spray::Curve {
+                heading,
+                outward,
+                flowing,
+            } => {
+                // 旋回では接線の先へ飛んで弧の外へ離れる。ときどき小さな滴がちぎれる。
+                let axis = heading * (0.46 + 0.46 * self.random())
+                    + outward * (0.20 + 0.47 * self.random());
+                let range = 0.22 + 0.72 * self.random();
+                let size = 1.75 + 3.12 * self.random().powi(2);
+                let drop = Drop {
+                    born: time,
+                    origin: p,
+                    throw: axis * (reach * range),
+                    flight: cfg.trail.lifetime.min(0.25) * (0.14 + 0.19 * range),
+                    radius: scale * width * size,
+                    alpha: strength * (0.75 + 0.25 * flowing),
+                    life: cfg.trail.lifetime * (0.62 + 0.32 * self.random()),
+                };
+                if self.random() < 0.36 {
+                    self.emit(Drop {
+                        radius: drop.radius * 0.50,
+                        throw: drop.throw * 1.27,
+                        flight: drop.flight * 1.15,
+                        ..drop
+                    });
+                }
+                self.emit(drop);
+            }
+            Spray::Flick { aim, side } => {
+                let count = 5 + (force * 4.) as usize;
+                for i in 0..count {
+                    // 墨の塊、その手前のちぎれた滴、遠くまで飛ぶ細かい飛沫を同じ方向にまとめる。
+                    let (range, size, spread) = match i {
+                        0 => (0.72, 7.1, 0.),
+                        1 => (0.39, 4.1, 0.055),
+                        2 => (1.12, 2.4, 0.08),
+                        _ => (
+                            0.38 + self.random() * 0.9,
+                            1.45 + self.random() * 1.85,
+                            0.26,
+                        ),
+                    };
+                    let lateral = (2. * self.random() - 1.) * spread;
+                    let drop = Drop {
+                        born: time,
+                        origin: p,
+                        throw: (aim * range + side * lateral) * reach,
+                        flight: cfg.trail.lifetime.min(0.25) * (0.17 + 0.16 * range),
+                        radius: scale * width * size * (0.82 + 0.36 * self.random()),
+                        alpha: strength,
+                        life: cfg.trail.lifetime * (0.81 + 0.19 * self.random()),
+                    };
+                    self.emit(drop);
+                }
+            }
+        }
+    }
+
+    // 判定中は次の発生位置だけを決め、飛沫の形や個数の計算は発生時に限る。
+    fn ink_release(
+        &mut self,
+        p: Point,
+        time: f64,
+        scale: f32,
+        enabled: bool,
+    ) -> Option<(f32, Spray)> {
+        let Some((prev, t)) = self.last else {
+            self.last = Some((p, time));
+            return None;
+        };
         if time <= t || prev == p {
-            return;
+            return None;
         }
         self.last = Some((p, time));
         let dt = (time - t) as f32;
-        if dt > 0.05 || (!cfg.trail.enabled && power <= 0.) {
+        if dt > 0.05 || !enabled {
             self.nib = Point::default();
             self.recent = Point::default();
             self.momentum = Point::default();
             self.last_flick = None;
             self.arc_left = 0.08;
-            return;
+            return None;
         }
         // 筆先と墨の向きの差、筆先自体が向きを変えた速さを別々に測る。
         let input = (p - prev) * (1. / (scale * dt.max(0.00005)));
@@ -99,7 +192,7 @@ impl Marks {
         let speed = self.momentum.len();
         let tip_speed = self.nib.len();
         if speed < 440. || tip_speed < 125. {
-            return;
+            return None;
         }
         let incoming = self.momentum * speed.recip();
         let heading = self.nib * tip_speed.recip();
@@ -114,94 +207,45 @@ impl Marks {
         let flick = turn > 1.
             || (local_turn > 0.085 && local_turn > 0.61 * turn)
             || (speed > 1050. && brake > 0.52);
-        let flowing = smooth((tip_speed - 570.) / 1210.)
-            * smooth((curve.abs() - 0.035) / 0.10)
-            * smooth((bend.abs() - 0.06) / 0.19);
+
         if flick {
             // 一度の切り返しを複数の入力にまたがって検出しても一度だけ飛ばす。
             if let Some((at, dir)) = self.last_flick
                 && (time - at < 0.068 || (time - at < 0.19 && dot(dir, incoming) > 0.))
             {
-                return;
+                return None;
             }
             self.last_flick = Some((time, incoming));
             self.arc_left = 0.08;
+            let aim = incoming + side * (bend * 0.46);
+            Some((speed, Spray::Flick { aim, side }))
         } else {
+            let flowing = smooth((tip_speed - 570.) / 1210.)
+                * smooth((curve.abs() - 0.035) / 0.10)
+                * smooth((bend.abs() - 0.06) / 0.19);
             if flowing < 0.04
                 || curve * bend <= 0.
                 || self.last_flick.is_some_and(|(at, _)| time - at < 0.046)
             {
-                return;
+                return None;
             }
             // 墨の速度ベクトルが掃いた角度。横向きの速度成分を半径に相当する
             // 遅れ距離で割るので、入力周期が変わっても同じ弧で同程度の量になる。
             let swept = curve.abs() * tip_speed * dt / (LAG * recent_speed);
             self.arc_left -= swept * flowing;
             if self.arc_left > 0. {
-                return;
+                return None;
             }
             self.arc_left = self.arc_left.max(-0.04) + 0.064 + 0.175 * self.random();
-        }
-        let force = smooth((speed - 440.) / 1750.);
-        let width = (cfg.trail.half_width / 10.5).sqrt();
-        let strength = if cfg.trail.enabled {
-            0.48 + 0.52 * force
-        } else {
-            power
-        };
-        let reach = scale * width * (21. + 0.024 * speed.min(4200.) + power * 34.);
-        if !flick {
-            // 旋回では接線の先へ飛んで弧の外へ離れる。ときどき小さな滴がちぎれる。
             let outward = Point(-heading.1, heading.0) * bend.signum();
-            let axis =
-                heading * (0.46 + 0.46 * self.random()) + outward * (0.20 + 0.47 * self.random());
-            let range = 0.22 + 0.72 * self.random();
-            let size = 1.75 + 3.12 * self.random().powi(2);
-            let drop = Drop {
-                born: time,
-                origin: p,
-                throw: axis * (reach * range),
-                flight: cfg.trail.lifetime.min(0.25) * (0.14 + 0.19 * range),
-                radius: scale * width * size,
-                alpha: strength * (0.75 + 0.25 * flowing),
-                life: cfg.trail.lifetime * (0.62 + 0.32 * self.random()),
-            };
-            if self.random() < 0.36 {
-                self.emit(Drop {
-                    radius: drop.radius * 0.50,
-                    throw: drop.throw * 1.27,
-                    flight: drop.flight * 1.15,
-                    ..drop
-                });
-            }
-            self.emit(drop);
-            return;
-        }
-        let aim = incoming + side * (bend * 0.46);
-        let count = 5 + (force * 4.) as usize;
-        for i in 0..count {
-            // 墨の塊、その手前のちぎれた滴、遠くまで飛ぶ細かい飛沫を同じ方向にまとめる。
-            let (range, size, spread) = match i {
-                0 => (0.72, 7.1, 0.),
-                1 => (0.39, 4.1, 0.055),
-                2 => (1.12, 2.4, 0.08),
-                _ => (
-                    0.38 + self.random() * 0.9,
-                    1.45 + self.random() * 1.85,
-                    0.26,
-                ),
-            };
-            let lateral = (2. * self.random() - 1.) * spread;
-            let drop = Drop {
-                born: time,
-                origin: p,
-                throw: (aim * range + side * lateral) * reach,
-                flight: cfg.trail.lifetime.min(0.25) * (0.17 + 0.16 * range),
-                radius: scale * width * size * (0.82 + 0.36 * self.random()),
-                alpha: strength,
-                life: cfg.trail.lifetime * (0.81 + 0.19 * self.random()),
-            };
-            self.emit(drop);
+            Some((
+                speed,
+                Spray::Curve {
+                    heading,
+                    outward,
+                    flowing,
+                },
+            ))
         }
     }
 

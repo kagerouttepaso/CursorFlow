@@ -202,9 +202,10 @@ fn ink_pressure(knots: &mut [Knot], scale: f32, lifetime: f32) {
         let a = knots[i.saturating_sub(5)];
         let b = knots[(i + 5).min(knots.len() - 1)];
         let span = (b.u - a.u) * 0.84 * lifetime;
-        let speed = (b.pos - a.pos).len() / (scale * span);
+        let chord = (b.pos - a.pos).len();
+        let speed = chord / (scale * span);
         let arc = (knots[i].pos - a.pos).len() + (b.pos - knots[i].pos).len();
-        let turn = 1. - (b.pos - a.pos).len() / arc.max(0.01);
+        let turn = 1. - chord / arc.max(0.01);
         knots[i].radius *= 1.18 - 0.67 * smooth((speed - 250.) / 2050.)
             + 0.68 * smooth(turn / 0.6) * smooth(arc / (14. * scale));
     }
