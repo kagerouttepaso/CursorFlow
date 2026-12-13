@@ -45,7 +45,58 @@ pub enum Color {
     #[default]
     Original,
     System,
+    SystemComplement,
     Fixed([u8; 3]),
+}
+
+impl Color {
+    pub fn follows_accent(self) -> bool {
+        matches!(self, Self::System | Self::SystemComplement)
+    }
+}
+
+fn luminance(rgb: [u8; 3]) -> f32 {
+    let [r, g, b] = rgb.map(|channel| {
+        let v = f32::from(channel) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+// 壁紙由来のくすんだ色でも、色相を半周ずらした先で彩度を確保する。
+// 無彩色に近く色相が不安定なときは、暗い背景に黄、明るい背景に青を使う。
+fn complement(accent: [u8; 3]) -> [u8; 3] {
+    let hi = *accent.iter().max().unwrap();
+    let span = hi - accent.iter().min().unwrap();
+    let light = luminance(accent);
+    let dark_background = light < 0.18;
+    let hue = if span < 16 {
+        if dark_background {
+            [255, 215, 48]
+        } else {
+            [40, 87, 255]
+        }
+    } else {
+        accent.map(|v| 40 + (215. * f32::from(hi - v) / f32::from(span)).round() as u8)
+    };
+    // 補色でも同じ明るさになり得る。元のアクセント色と主色の比が
+    // 3:1 になるまで、色相を保ったまま白または黒に寄せる。
+    let target = if dark_background { 255. } else { 0. };
+    for step in 0..=16 {
+        let rgb = hue.map(|v| {
+            let x = f32::from(v);
+            (x + (target - x) * step as f32 / 16.).round() as u8
+        });
+        let y = luminance(rgb);
+        if light.max(y) + 0.05 >= 3. * (light.min(y) + 0.05) {
+            return rgb;
+        }
+    }
+    [target as u8; 3]
 }
 
 #[derive(Clone, Debug, Default)]
@@ -312,6 +363,7 @@ impl Preset {
         let rgb = match self.trail.color {
             Color::Original => None,
             Color::System => self.accent,
+            Color::SystemComplement => self.accent.map(complement),
             Color::Fixed(rgb) => Some(rgb),
         };
         self.style = crate::effects::Style::for_kind(self.kind, rgb);
@@ -327,6 +379,33 @@ impl Preset {
 
     pub fn reset_shake(&mut self) {
         self.shake = ShakeConfig::default();
+    }
+}
+
+#[test]
+fn complement_keeps_a_distinct_hue_and_luminance() {
+    for r in (0..=255).step_by(17) {
+        for g in (0..=255).step_by(17) {
+            for b in (0..=255).step_by(17) {
+                let accent = [r, g, b];
+                let other = complement(accent);
+                let (a, c) = (luminance(accent), luminance(other));
+                assert!(
+                    a.max(c) + 0.05 >= 3. * (a.min(c) + 0.05),
+                    "{accent:?} {other:?}"
+                );
+                if r == g && g == b {
+                    assert_ne!(other[0], other[2]);
+                } else {
+                    // 色相を半周ずらすと、最大の成分と最小の成分が入れ替わる。
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            assert_eq!(accent[i].cmp(&accent[j]), other[j].cmp(&other[i]));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -369,6 +448,8 @@ fn legacy_flow_and_individual_colors_survive_switches_and_restart() {
     assert!(!cfg.trail.enabled);
     cfg.trail.half_width = 16.;
     cfg.set_color(Color::Fixed([8, 115, 199]));
+    cfg.select(Kind::Comet);
+    cfg.set_color(Color::SystemComplement);
     cfg.select(Kind::Ink);
     cfg.set_color(Color::Fixed([81, 84, 98]));
     cfg.set_color(Color::System);
@@ -382,6 +463,11 @@ fn legacy_flow_and_individual_colors_survive_switches_and_restart() {
     loaded.set_accent([65, 32, 105]);
     assert_eq!(loaded.rgb(), [65, 32, 105]);
     assert_eq!(loaded.fixed_rgb(), Some([81, 84, 98]));
+    loaded.select(Kind::Comet);
+    assert_eq!(loaded.color(), Color::SystemComplement);
+    assert_eq!(loaded.rgb(), complement([65, 32, 105]));
+    loaded.set_accent([0, 120, 212]);
+    assert_eq!(loaded.rgb(), complement([0, 120, 212]));
     loaded.select(Kind::Silk);
     assert_eq!(loaded.trail.half_width, 16.);
     loaded.set_accent([4, 18, 3]);

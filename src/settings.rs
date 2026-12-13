@@ -44,8 +44,15 @@ const LOCAL: usize = 210;
 const COMMON: usize = 211;
 const COLOR_MODE: usize = 220;
 const SYSTEM_COLOR: usize = COLOR_MODE + 1;
-const FIXED_COLOR: usize = COLOR_MODE + 2;
-const PICK: usize = 223;
+const COMPLEMENT_COLOR: usize = COLOR_MODE + 2;
+const FIXED_COLOR: usize = COLOR_MODE + 3;
+const COLOR_LABELS: [&str; 4] = [
+    "オリジナル",
+    "Windows のアクセントカラーに合わせる",
+    "Windows のアクセントカラーの補色",
+    "固定色",
+];
+const PICK: usize = COLOR_MODE + COLOR_LABELS.len();
 const SWATCH: usize = 230;
 const PALETTE: [[u8; 3]; 8] = [
     [38, 125, 250],
@@ -282,21 +289,14 @@ impl Panel {
         let start = self.controls.len();
         self.child(label, "光の色", plain, HEADING, [25, 229, 120, 32])?;
         self.color_value = self.child(label, "", RIGHT, NOTE, [200, 234, 178, 23])?;
-        for (i, text) in [
-            "オリジナル",
-            "Windows のアクセントカラーに合わせる",
-            "固定色",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            self.button(COLOR_MODE + i, text, [24, 268 + i as i32 * 39, 356, 36])?;
+        for (i, text) in COLOR_LABELS.into_iter().enumerate() {
+            self.button(COLOR_MODE + i, text, [24, 262 + i as i32 * 34, 356, 32])?;
         }
         for (i, [r, g, b]) in PALETTE.into_iter().enumerate() {
             self.button(
                 SWATCH + i,
                 &format!("固定色 #{r:02X}{g:02X}{b:02X}"),
-                [27 + 45 * i as i32, 392, 34, 34],
+                [27 + 45 * i as i32, 401, 34, 34],
             )?;
         }
         self.button(PICK, "色を選ぶ…", [26, 441, 166, 36])?;
@@ -555,12 +555,13 @@ impl Panel {
             )?;
         }
         let mode = match cfg.color() {
-            Color::Original => 0,
-            Color::System => 1,
-            Color::Fixed(_) => 2,
+            Color::Original => COLOR_MODE,
+            Color::System => SYSTEM_COLOR,
+            Color::SystemComplement => COMPLEMENT_COLOR,
+            Color::Fixed(_) => FIXED_COLOR,
         };
-        for i in 0..3 {
-            self.mark(COLOR_MODE + i, (mode == i) as isize);
+        for id in COLOR_MODE..PICK {
+            self.mark(id, (mode == id) as isize);
         }
         for (i, color) in PALETTE.into_iter().enumerate() {
             self.mark(SWATCH + i, (cfg.color() == Color::Fixed(color)) as isize);
@@ -587,7 +588,7 @@ impl Panel {
                 let group = [
                     (CARD, Kind::ALL.len()),
                     (LOCAL, 2),
-                    (COLOR_MODE, 3),
+                    (COLOR_MODE, COLOR_LABELS.len()),
                     (SWATCH, PALETTE.len()),
                 ]
                 .into_iter()
@@ -644,6 +645,7 @@ impl Panel {
             }
             COLOR_MODE => cfg.set_color(Color::Original),
             SYSTEM_COLOR => cfg.set_color(Color::System),
+            COMPLEMENT_COLOR => cfg.set_color(Color::SystemComplement),
             FIXED_COLOR => cfg.set_color(Color::Fixed(cfg.fixed_rgb().unwrap_or(PALETTE[0]))),
             PICK => {
                 if self.picker.is_none() {

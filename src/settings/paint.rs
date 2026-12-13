@@ -249,7 +249,7 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
             fill(dc, &rect(0, h - line, w, line), blend(normal(), 13));
         }
         title(dc, hwnd, rect(0, 0, w, h - bar), ink, DT_CENTER);
-    } else if (COLOR_MODE..COLOR_MODE + 3).contains(&id) {
+    } else if (COLOR_MODE..PICK).contains(&id) {
         let d = (h * 16 / 36).max(10);
         let x = d * 3 / 4;
         let y = (h - d) / 2;

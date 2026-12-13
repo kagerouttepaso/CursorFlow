@@ -450,7 +450,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
     let mut panel = settings::Panel::default();
     // 標準色・固定色だけで使う場合、設定を開くまで WinRT の読み込みは不要。
     let mut accent = None;
-    if cfg.color() == config::Color::System {
+    if cfg.color().follows_accent() {
         cfg.set_accent(
             accent
                 .get_or_insert_with(|| accent::Accent::watch(hwnd))
@@ -543,17 +543,16 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         let old_color = cfg.color();
         let old_kind = cfg.kind;
         let changed = panel.apply(&mut cfg, path.as_deref())?;
-        let theme_changed = if e.settings
-            || (changed && cfg.color() == config::Color::System && accent.is_none())
-        {
-            cfg.set_accent(
-                accent
-                    .get_or_insert_with(|| accent::Accent::watch(hwnd))
-                    .rgb(),
-            )
-        } else {
-            e.accent && accent.as_ref().is_some_and(|a| cfg.set_accent(a.rgb()))
-        };
+        let theme_changed =
+            if e.settings || (changed && cfg.color().follows_accent() && accent.is_none()) {
+                cfg.set_accent(
+                    accent
+                        .get_or_insert_with(|| accent::Accent::watch(hwnd))
+                        .rgb(),
+                )
+            } else {
+                e.accent && accent.as_ref().is_some_and(|a| cfg.set_accent(a.rgb()))
+            };
         if theme_changed && panel.visible() {
             panel.sync_external(&mut cfg)?;
         }
