@@ -165,48 +165,38 @@ fn gpu_draw_time() -> Result<()> {
             clip.bottom - clip.top
         );
         measure(&title, &|| gpu.draw(&view, full, clip, &c, &[]).unwrap())?;
-        if name == "大円" {
-            for kind in crate::config::Kind::ALL
-                .into_iter()
-                .skip(1)
-                .filter(|k| *k != crate::config::Kind::Comet)
-            {
-                c.frame[2][1] = kind as usize as f32;
-                measure(kind.name(), &|| {
-                    gpu.draw(&view, full, clip, &c, &[]).unwrap()
+        if name == "大円" || energy > 0. {
+            for kind in crate::config::Kind::ALL.into_iter().skip(1) {
+                let mut cfg = Preset::default();
+                cfg.select(kind);
+                cfg.trail.lifetime = 0.3;
+                let mut marks = crate::effects::marks::Marks::default();
+                let mut motion = Motion::default();
+                for i in 0..=800 {
+                    let t = i as f64 * 0.001;
+                    let p = Point(1720., 720.)
+                        + path((t as f32 - 0.8) * if energy > 0. { 4. } else { 2. });
+                    motion.push(p, t, 1., &cfg);
+                    marks.push(p, t, 1., energy, &cfg);
+                }
+                let mut knots = vec![];
+                let mut sample = motion.frame(0.8, &cfg);
+                sample.focus = energy;
+                let effect = cfg.compose(&sample, &mut knots);
+                let mut scene = Constants::scene(&effect, &knots);
+                let sparks = marks.sample(kind, 0.8);
+                let r = scene.extent().unwrap();
+                scene.frame[0] = c.frame[0];
+                scene.quad = [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
+                let region = if energy > 0. {
+                    full
+                } else {
+                    particles::bounds(sparks).map_or(r, |b| union(r, b))
+                };
+                measure(&format!("{kind:?} {name} {}粒", sparks.len()), &|| {
+                    gpu.draw(&view, full, region, &scene, sparks).unwrap()
                 })?;
             }
-        }
-        if name == "大円" || energy > 0. {
-            let mut cfg = Preset::default();
-            cfg.select(crate::config::Kind::Comet);
-            cfg.trail.lifetime = 0.3;
-            let mut comet = crate::effects::comet::Comet::default();
-            let mut motion = Motion::default();
-            for i in 0..=800 {
-                let t = i as f64 * 0.001;
-                let p =
-                    Point(1720., 720.) + path((t as f32 - 0.8) * if energy > 0. { 4. } else { 2. });
-                motion.push(p, t, 1., &cfg);
-                comet.push(p, t, 1., energy, &cfg);
-            }
-            let mut knots = vec![];
-            let mut sample = motion.frame(0.8, &cfg);
-            sample.focus = energy;
-            let effect = cfg.compose(&sample, &mut knots);
-            let mut scene = Constants::scene(&effect, &knots);
-            let sparks = comet.sample(0.8);
-            let r = scene.extent().unwrap();
-            scene.frame[0] = c.frame[0];
-            scene.quad = [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
-            let region = if energy > 0. {
-                full
-            } else {
-                union(r, particles::bounds(sparks).unwrap())
-            };
-            measure(&format!("Comet {name} {}粒", sparks.len()), &|| {
-                gpu.draw(&view, full, region, &scene, sparks).unwrap()
-            })?;
         }
         if energy > 0. {
             // 右隣のモニターには帯もカーソルもない。

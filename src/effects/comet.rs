@@ -12,14 +12,14 @@ pub struct Spark {
     pub pos: Point,
     pub radius: f32,
     pub alpha: f32,
-    axis: Point,
-    stretch: f32,
-    glint: f32,
+    pub(super) axis: Point,
+    pub(super) stretch: f32,
+    pub(super) glint: f32,
 }
 
 impl Spark {
     pub fn extent(&self) -> f32 {
-        self.radius * (self.stretch + 0.5)
+        self.radius * (self.stretch + 0.5).max(1.25)
     }
 }
 

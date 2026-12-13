@@ -14,17 +14,6 @@ impl Renderer {
 
 pub(super) fn previews(gpu: &Pipeline, cfg: &Preset) -> Result<Vec<Vec<u8>>> {
     let mut sample = cfg.clone();
-    let path = |u: f32| Point(232. - 248. * u, 59. + 26. * (u * 7.2 - 0.48).sin());
-    let motion = MotionFrame {
-        time: 0.,
-        center: path(0.),
-        scale: 2.,
-        light: 1.,
-        build: 0.,
-        focus: 0.,
-        locating: false,
-        controls: Some(std::array::from_fn(|i| path((i + 1) as f32 / LINKS as f32))),
-    };
     let mut knots = Vec::with_capacity(MAX_SEGMENTS + 1);
     Kind::ALL
         .into_iter()
@@ -32,18 +21,39 @@ pub(super) fn previews(gpu: &Pipeline, cfg: &Preset) -> Result<Vec<Vec<u8>>> {
             sample.select(kind);
             sample.trail.enabled = true;
             sample.trail.half_width = 11.;
+            // 各見本は同じ動き。幕の高さや飛沫の広がりに合わせて余白を取る。
+            let (scale, y, amplitude) = match kind {
+                Kind::Silk => (1.55, 59., 22.),
+                Kind::Aurora => (1.0, 81., 18.),
+                Kind::Ink => (1.15, 60., 19.),
+                _ => (2., 59., 26.),
+            };
+            let path = |u: f32| Point(232. - 248. * u, y + amplitude * (u * 7.2 - 0.48).sin());
+            let motion = MotionFrame {
+                time: 0.,
+                center: path(0.),
+                scale,
+                light: 1.,
+                build: 0.,
+                focus: 0.,
+                locating: false,
+                controls: Some(std::array::from_fn(|i| path((i + 1) as f32 / LINKS as f32))),
+            };
+            if matches!(kind, Kind::Aurora | Kind::Ink) {
+                sample.trail.lifetime = 0.245;
+            }
             let frame = sample.compose(&motion, &mut knots);
             let mut c = Constants::scene(&frame, &knots);
             c.frame[0] = [0., 0., 1. / 256., 1. / 120.];
             c.quad = [0., 0., 256., 120.];
-            let mut comet = crate::effects::comet::Comet::default();
-            if kind == Kind::Comet {
+            let mut marks = crate::effects::marks::Marks::default();
+            if matches!(kind, Kind::Comet | Kind::Aurora | Kind::Ink) {
                 for i in 0..=160 {
                     let u = 1. - i as f32 / 160.;
-                    comet.push(path(u), i as f64 * 0.001, motion.scale, 0., &sample);
+                    marks.push(path(u), i as f64 * 0.001, motion.scale, 0., &sample);
                 }
             }
-            let mut image = readback(gpu, &c, 256, 120, comet.sample(0.16))?;
+            let mut image = readback(gpu, &c, 256, 120, marks.sample(kind, 0.16))?;
             for pixel in image.as_chunks_mut::<4>().0 {
                 let transparent = 255 - pixel[3] as u16;
                 for (channel, bg) in pixel.iter_mut().zip([38u16, 25, 16]) {

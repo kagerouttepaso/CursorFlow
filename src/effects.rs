@@ -1,4 +1,6 @@
 pub mod comet;
+pub mod marks;
+mod silk;
 
 use crate::{
     config::{Kind, Preset},
@@ -82,8 +84,8 @@ impl Style {
             },
             breadth: match kind {
                 Kind::Flow => 1.,
-                Kind::Silk => 1.45,
-                Kind::Aurora => 1.7,
+                Kind::Silk => 1.,
+                Kind::Aurora => 1.12,
                 Kind::Comet => 2.0,
                 Kind::Ink => 1.15,
             },
@@ -161,6 +163,13 @@ impl Preset {
             * (1. + (self.style.breadth - 1.) * detail);
         let visible = if self.trail.enabled { 1. } else { energy };
         let opacity = stroke(motion, width, out) * visible;
+        if !out.is_empty() {
+            match self.kind {
+                Kind::Silk => silk::weave(out, motion, width),
+                Kind::Ink => ink_pressure(out, motion.scale, self.trail.lifetime),
+                _ => {}
+            }
+        }
         EffectFrame {
             center: motion.center,
             scale: motion.scale,
@@ -173,6 +182,21 @@ impl Preset {
             dim: self.shake.dim,
             style: self.style,
         }
+    }
+}
+
+// 速く払った部分は細く、方向が変わるところには墨を多く残す。
+// 広めの時間窓で動きを測り、入力点ごとの速度のばらつきを拾わない。
+fn ink_pressure(knots: &mut [Knot], scale: f32, lifetime: f32) {
+    for i in 0..knots.len() {
+        let a = knots[i.saturating_sub(5)];
+        let b = knots[(i + 5).min(knots.len() - 1)];
+        let span = (b.u - a.u) * 0.84 * lifetime;
+        let speed = (b.pos - a.pos).len() / (scale * span);
+        let arc = (knots[i].pos - a.pos).len() + (b.pos - knots[i].pos).len();
+        let turn = 1. - (b.pos - a.pos).len() / arc.max(0.01);
+        knots[i].radius *= 1.18 - 0.67 * smooth((speed - 250.) / 2050.)
+            + 0.68 * smooth(turn / 0.6) * smooth(arc / (14. * scale));
     }
 }
 

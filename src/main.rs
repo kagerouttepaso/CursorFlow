@@ -460,7 +460,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
     let mut tray = Tray::new(hwnd, instance)?;
     let mut renderer = None::<Renderer>;
     let mut motion = Motion::default();
-    let mut comet = effects::comet::Comet::default();
+    let mut marks = effects::marks::Marks::default();
     let mut knots = Vec::with_capacity(limits::MAX_SEGMENTS + 1);
     let mut input = Input::default();
     let mut waits = Vec::new();
@@ -537,7 +537,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         }
         if e.menu || e.toggle || switched {
             motion = Motion::default();
-            comet = effects::comet::Comet::default();
+            marks = effects::marks::Marks::default();
             input = Input::default();
         }
         let old_color = cfg.color();
@@ -558,7 +558,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
             panel.sync_external(&mut cfg)?;
         }
         if cfg.kind != old_kind {
-            comet = effects::comet::Comet::default();
+            marks = effects::marks::Marks::default();
         }
         if (e.settings
             || ((theme_changed || changed && old_color != cfg.color()) && panel.visible()))
@@ -578,8 +578,8 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 input.read(now, |p, t| {
                     let scale = gpu.scale(p);
                     motion.push(p, t, scale, &cfg);
-                    if cfg.kind == Kind::Comet {
-                        comet.push(p, t, scale, motion.energy(t, &cfg), &cfg);
+                    if matches!(cfg.kind, Kind::Comet | Kind::Aurora | Kind::Ink) {
+                        marks.push(p, t, scale, motion.energy(t, &cfg), &cfg);
                     }
                 });
             }
@@ -587,11 +587,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
             if signaled.is_some() || started || changed || theme_changed || e.menu || e.toggle {
                 let state = motion.frame(now, &cfg);
                 let frame = cfg.compose(&state, &mut knots);
-                let sparks = if cfg.kind == Kind::Comet {
-                    comet.sample(state.time)
-                } else {
-                    &[]
-                };
+                let sparks = marks.sample(cfg.kind, state.time);
                 if gpu.render(&frame, &knots, sparks, signaled.take()).is_err() {
                     // 画面切り替え中にデバイスを作れない期間もトレイ操作は維持する。
                     renderer = None;

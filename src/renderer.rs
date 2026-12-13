@@ -286,9 +286,10 @@ impl Constants {
             let start = i * GROUP_SIZE;
             let mut min = group[0].pos;
             let mut max = min;
-            // 半径は単調減少。先頭の半径は群全体のグロウを含む。
-            let r = group[0].radius + 1.;
+            // 筆圧や折り返して描く糸では途中の節が最も太くなる。
+            let mut r = group[0].radius + 1.;
             for k in &knots[start + 1..=(start + GROUP_SIZE).min(knots.len() - 1)] {
+                r = r.max(k.radius + 1.);
                 min = Point(min.0.min(k.pos.0), min.1.min(k.pos.1));
                 max = Point(max.0.max(k.pos.0), max.1.max(k.pos.1));
             }
