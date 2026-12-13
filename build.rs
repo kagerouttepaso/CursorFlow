@@ -91,6 +91,8 @@ END
         ("ribbonVS", "vs_5_0"),
         ("curtainVS", "vs_5_0"),
         ("curtainPS", "ps_5_0"),
+        ("silkVS", "vs_5_0"),
+        ("silkPS", "ps_5_0"),
         ("sparkVS", "vs_5_0"),
         ("sparkPS", "ps_5_0"),
         ("screenVS", "vs_5_0"),

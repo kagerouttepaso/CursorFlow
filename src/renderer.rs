@@ -345,6 +345,8 @@ struct Pipeline {
     ribbon_vs: ID3D11VertexShader,
     curtain_vs: ID3D11VertexShader,
     curtain_ps: ID3D11PixelShader,
+    silk_vs: ID3D11VertexShader,
+    silk_ps: ID3D11PixelShader,
     ribbon_ps: [ID3D11PixelShader; crate::config::Kind::ALL.len()],
     screen_vs: ID3D11VertexShader,
     screen_ps: ID3D11PixelShader,
@@ -393,12 +395,19 @@ impl Pipeline {
                 None,
                 Some(&mut curtain_vs),
             )?;
+            let mut silk_vs = None;
+            device.CreateVertexShader(
+                include_bytes!(concat!(env!("OUT_DIR"), "/silkVS")),
+                None,
+                Some(&mut silk_vs),
+            )?;
             let pixel = |bytes: &[u8]| -> Result<ID3D11PixelShader> {
                 let mut shader = None;
                 device.CreatePixelShader(bytes, None, Some(&mut shader))?;
                 Ok(shader.unwrap())
             };
             let curtain_ps = pixel(include_bytes!(concat!(env!("OUT_DIR"), "/curtainPS")))?;
+            let silk_ps = pixel(include_bytes!(concat!(env!("OUT_DIR"), "/silkPS")))?;
             let ribbon_ps = [
                 pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS0")))?,
                 pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS1")))?,
@@ -462,6 +471,8 @@ impl Pipeline {
                 ribbon_vs: ribbon_vs.unwrap(),
                 curtain_vs: curtain_vs.unwrap(),
                 curtain_ps,
+                silk_vs: silk_vs.unwrap(),
+                silk_ps,
                 ribbon_ps,
                 screen_vs: screen_vs.unwrap(),
                 screen_ps: screen_ps.unwrap(),
@@ -533,7 +544,14 @@ impl Pipeline {
                 pass.draw(ctx, sparks)?;
             }
             if trail {
-                if frame.curtain[0] > 0. {
+                if frame.frame[2][1] == crate::config::Kind::Silk as usize as f32
+                    && frame.frame[4][3] == MAX_SEGMENTS as f32
+                {
+                    // なびく3本の曲線を両端と折り目に使い、2枚の面を張る。
+                    ctx.VSSetShader(&self.silk_vs, None);
+                    ctx.PSSetShader(&self.silk_ps, None);
+                    ctx.DrawInstanced(6 * (MAX_SEGMENTS / 3) as u32, 2, 0, 0);
+                } else if frame.curtain[0] > 0. {
                     ctx.VSSetShader(&self.curtain_vs, None);
                     ctx.PSSetShader(&self.curtain_ps, None);
                     ctx.DrawInstanced(

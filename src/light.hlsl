@@ -100,12 +100,7 @@ struct VeilVertex {
     nointerpolation float3 dy : TEXCOORD3;
 };
 
-VeilVertex curtainVS(uint id : SV_VertexID, uint row : SV_InstanceID) {
-    uint i = id/6;
-    bool second = (id%6)>=3;
-    VeilPoint a = veilPoint(i+uint(second),row+uint(second));
-    VeilPoint b = veilPoint(i+1,row);
-    VeilPoint c = veilPoint(i,row+1);
+VeilVertex surfaceTriangle(uint id, VeilPoint a, VeilPoint b, VeilPoint c) {
     float2 ab=b.p-a.p, ac=c.p-a.p;
     float det=ab.x*ac.y-ab.y*ac.x;
     float inv=abs(det)>.00001 ? 1./det : 0;
@@ -117,6 +112,56 @@ VeilVertex curtainVS(uint id : SV_VertexID, uint row : SV_InstanceID) {
     v.dx=((b.uv-a.uv)*ac.y-(c.uv-a.uv)*ab.y)*inv;
     v.dy=((c.uv-a.uv)*ab.x-(b.uv-a.uv)*ac.x)*inv;
     return v;
+}
+
+VeilVertex curtainVS(uint id : SV_VertexID, uint row : SV_InstanceID) {
+    uint i = id/6;
+    bool second = (id%6)>=3;
+    VeilPoint a = veilPoint(i+uint(second),row+uint(second));
+    VeilPoint b = veilPoint(i+1,row);
+    VeilPoint c = veilPoint(i,row+1);
+    return surfaceTriangle(id,a,b,c);
+}
+
+// 中央の軌道だけが末端から先端の順に格納されている。
+static const uint silkN = MAX_SEGMENTS/3;
+VeilPoint silkPoint(uint i, uint rail) {
+    uint j = rail==0 ? i : (rail==1 ? 2*silkN-i : 2*silkN+i);
+    float4 k = knots[j];
+    uint lo = max(0,(int)i-2), hi = min(i+2,silkN);
+    float2 tangent = knots[2*silkN-lo].xy-knots[2*silkN-hi].xy;
+    // 繊維に沿う方向が変わると反射する位置も変わる。
+    float tilt = dot(tangent,float2(.74,-.67))/(length(tangent)+scale);
+    VeilPoint v;
+    v.p = k.xy-origin;
+    v.uv = float3(k.z,rail*.5,tilt);
+    return v;
+}
+
+VeilVertex silkVS(uint id : SV_VertexID, uint row : SV_InstanceID) {
+    uint i=id/6, s=uint((id%6)>=3);
+    return surfaceTriangle(id,silkPoint(i+s,row+s),silkPoint(i+1,row),silkPoint(i,row+1));
+}
+
+float4 silkPS(VeilVertex v) : SV_Target {
+    float2 d = v.position.xy+viewportOffset-v.base;
+    float3 uv = v.uv+d.x*v.dx+d.y*v.dy;
+    float u = saturate(uv.x), t = saturate(uv.y);
+    float wave = curtain.z-4.8*curtain.y*u;
+    float fold = .5+.25*uv.z+.24*sin(2*wave+8*u);
+    float offset = t-fold;
+    float luster = exp2(-24*offset*offset);
+    float glint = exp2(-164*offset*offset);
+    float grain = 1-smoothstep(.012,.036,abs(v.dx.y)+abs(v.dy.y));
+    float fiber = grain*sin(t*78+u*2);
+    float tone = saturate(.23+.63*luster+.16*uv.z+.028*fiber);
+    float3 dye = lerp(blue,ice,tone);
+    float3 silk = lerp(dye,hot,.46*luster+.47*glint);
+    float alpha = (.39+.36*luster+.15*glint+.02*fiber+.08*charge);
+    float2 span=abs(v.dx.xy)+abs(v.dy.xy);
+    alpha *= 1-smoothstep(.18,.65,span.y);
+    alpha *= smoothstep(.01,.12,u)*(1-smoothstep(.44,.93,u))*opacity;
+    return float4(silk*alpha,alpha);
 }
 
 float4 curtainPS(VeilVertex v) : SV_Target {
@@ -175,12 +220,14 @@ float4 sparkPS(SparkVertex v) : SV_Target {
         float soak = v.light.y;
         // 着地するまでは前が丸く、筆先へ細く糸を引く。
         uv.y *= 1 + (.45-.76*uv.x)*(1-soak);
-        float r = length(uv) + soak*.042*sin(11*uv.x+4*uv.y)*sin(7*uv.y-3*uv.x);
-        float aa = min(.44,.55/v.light.z);
-        float pigment = 1-smoothstep(.65-aa,.65+aa,r);
-        float stain = (1-smoothstep(.40,1,r))*soak;
-        float a = saturate(pigment*(1-.58*soak)+.54*stain)*v.light.x;
-        float3 tint = lerp(ice,blue,.70*smoothstep(.22,.68,r));
+        float r = length(uv) + soak*.026*sin(11*uv.x+4*uv.y)*sin(7*uv.y-3*uv.x);
+        // 輪郭のアンチエイリアスだけを残す。外側へのにじみや光彩は付けない。
+        float edge = (r-.73)*v.light.z;
+        float a = (1-smoothstep(-.48,.48,edge))*v.light.x;
+        float lip = smoothstep(-1.05,-.16,edge)*saturate(v.light.z-1.);
+        float3 tint = lerp(ice,blue,.56*lip);
+        float gleam = 1-smoothstep(.08,.21,length(uv+float2(.17,.29)));
+        tint = lerp(tint,hot,.57*gleam*saturate(v.light.z-2.));
         return float4(tint*a,a);
     }
     // 芯の輪郭は約1画素でなじませ、小さな粒にも明暗差を残す。
@@ -220,15 +267,16 @@ float4 shadeTrail(float best, float u, float across, float widthPx, uint segment
         float d = across;
         float taper = 1-smoothstep(.48,1,u);
         if (kind == 1) {
-            // 3本の中心線は独立に動く。糸の芯を1画素程度まで保つ。
-            float w = max(.096,.83/max(widthPx,.01));
-            float thread = exp2(-r2/(w*w))*min(1,.19/w);
+            // 面が細く折り重なった場所でも、薄い縁と折り目だけは残す。
+            float w = max(.078,.85/max(widthPx,.01));
+            float thread = exp2(-r2/(w*w))*min(1,.20/w);
             uint strand = segment / (MAX_SEGMENTS / 3);
-            float sheen = .38+.32*sin(4*u+strand*2.0944);
-            float3 silk = strand==2 ? lerp(blue,bright,.70) : bright;
-            a = saturate(.17*glow+.13*body+.93*thread)*taper*smoothstep(0,.16,best);
-            rgb = lerp(blue,silk,saturate(.15+body+.36*thread));
-            rgb = lerp(rgb,hot,sheen*thread);
+            float sheen = .5+.5*sin(6*u+strand*2.0944-curtain.z);
+            float pull = 1-smoothstep(.01,.17,u);
+            float hem = strand==1 ? .11 : .34;
+            a = saturate(.06*glow+(.11+.25*pull)*body+(hem+.29*sheen+.36*pull)*thread)*taper*smoothstep(0,.16,best);
+            rgb = lerp(blue,bright,.46+.48*sheen);
+            rgb = lerp(rgb,hot,.57*sheen*thread);
         } else if (kind == 2) {
             // Aurora：幕の裾だけを明るくして、折り目でも流れを見失わないようにする。
             a = saturate(.44*glow+(.47+.16*charge)*exp2(-20*r2))*taper;

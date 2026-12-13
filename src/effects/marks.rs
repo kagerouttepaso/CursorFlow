@@ -11,8 +11,11 @@ pub struct Marks {
     comet: Comet,
     last: Option<(Point, f64)>,
     nib: Point,
+    recent: Point,
     momentum: Point,
     last_flick: Option<(f64, Point)>,
+    // 次の滴が離れるまでに必要な回転角。時間ではなくストロークで進める。
+    arc_left: f32,
     seed: u32,
     live: VecDeque<Drop>,
     visible: Vec<Spark>,
@@ -35,15 +38,15 @@ impl Drop {
         if !(0.0..1.).contains(&u) {
             return None;
         }
-        // 払いの方向へ細長く飛んで着地し、中心を動かさずに染みが広がる。
+        // 細く尾を引いて飛び、着地するとわずかに平たくなる。輪郭を保って消す。
         let t = (age / self.flight).min(1.);
         let soak = smooth((age - self.flight) / (0.65 * (self.life - self.flight)));
         Some(Spark {
             pos: self.origin + self.throw * (t * (2. - t)),
             axis: self.throw * (1. / self.throw.len().max(0.001)),
-            radius: self.radius * (0.50 + 0.50 * t + 0.75 * soak),
-            stretch: 1. + 0.56 * (1. - soak) + 3.6 * (1. - t).powi(2),
-            alpha: self.alpha * smooth(u / 0.05) * (1. - smooth((u - 0.35) / 0.65)),
+            radius: self.radius * (0.56 + 0.44 * t + 0.19 * soak),
+            stretch: 1.12 + 0.54 * (1. - soak) + 4.2 * (1. - t).powi(2),
+            alpha: self.alpha * smooth(u / 0.028) * (1. - smooth((u - 0.54) / 0.46)),
             glint: soak,
         })
     }
@@ -76,13 +79,22 @@ impl Marks {
         let dt = (time - t) as f32;
         if dt > 0.05 || (!cfg.trail.enabled && power <= 0.) {
             self.nib = Point::default();
+            self.recent = Point::default();
             self.momentum = Point::default();
             self.last_flick = None;
+            self.arc_left = 0.08;
             return;
         }
-        // ペン先より墨のほうが遅れて向きを変える。その差が開いた瞬間だけ墨を飛ばす。
+        // 筆先と墨の向きの差、筆先自体が向きを変えた速さを別々に測る。
         let input = (p - prev) * (1. / (scale * dt.max(0.00005)));
+        let old_nib = self.nib;
         self.nib = self.nib.lerp(input, 1. - (-dt / 0.006).exp());
+        // 1入力ずつの角度はピクセルの丸めに敏感。短い区間と長い区間で
+        // 向きを比べ、ゆるやかな旋回を何度も切り返しと誤認しないようにする。
+        const LAG: f32 = 0.012;
+        self.recent = self
+            .recent
+            .lerp(old_nib.lerp(self.nib, 0.5), 1. - (-dt / LAG).exp());
         self.momentum = self.momentum.lerp(input, 1. - (-dt / 0.047).exp());
         let speed = self.momentum.len();
         let tip_speed = self.nib.len();
@@ -93,16 +105,43 @@ impl Marks {
         let heading = self.nib * tip_speed.recip();
         let turn = 1. - dot(incoming, heading);
         let brake = 1. - tip_speed / speed;
-        // 直進では距離にも速さにも比例させない。勢いのある払いの急減速も拾う。
-        if turn < 0.043 && !(speed > 1050. && brake > 0.52) {
-            return;
+        let side = Point(-incoming.1, incoming.0);
+        let bend = -dot(heading, side);
+        let recent_speed = self.recent.len().max(1.);
+        let recent = self.recent * recent_speed.recip();
+        let local_turn = 1. - dot(recent, heading);
+        let curve = dot(recent, Point(-heading.1, heading.0));
+        let flick = turn > 1.
+            || (local_turn > 0.085 && local_turn > 0.61 * turn)
+            || (speed > 1050. && brake > 0.52);
+        let flowing = smooth((tip_speed - 570.) / 1210.)
+            * smooth((curve.abs() - 0.035) / 0.10)
+            * smooth((bend.abs() - 0.06) / 0.19);
+        if flick {
+            // 一度の切り返しを複数の入力にまたがって検出しても一度だけ飛ばす。
+            if let Some((at, dir)) = self.last_flick
+                && (time - at < 0.068 || (time - at < 0.19 && dot(dir, incoming) > 0.))
+            {
+                return;
+            }
+            self.last_flick = Some((time, incoming));
+            self.arc_left = 0.08;
+        } else {
+            if flowing < 0.04
+                || curve * bend <= 0.
+                || self.last_flick.is_some_and(|(at, _)| time - at < 0.046)
+            {
+                return;
+            }
+            // 墨の速度ベクトルが掃いた角度。横向きの速度成分を半径に相当する
+            // 遅れ距離で割るので、入力周期が変わっても同じ弧で同程度の量になる。
+            let swept = curve.abs() * tip_speed * dt / (LAG * recent_speed);
+            self.arc_left -= swept * flowing;
+            if self.arc_left > 0. {
+                return;
+            }
+            self.arc_left = self.arc_left.max(-0.04) + 0.064 + 0.175 * self.random();
         }
-        if let Some((at, dir)) = self.last_flick
-            && (time - at < 0.113 || (time - at < 0.30 && dot(dir, incoming) > -0.36))
-        {
-            return;
-        }
-        self.last_flick = Some((time, incoming));
         let force = smooth((speed - 440.) / 1750.);
         let width = (cfg.trail.half_width / 10.5).sqrt();
         let strength = if cfg.trail.enabled {
@@ -110,11 +149,36 @@ impl Marks {
         } else {
             power
         };
-        let side = Point(-incoming.1, incoming.0);
-        let bend = -dot(heading, side);
+        let reach = scale * width * (21. + 0.024 * speed.min(4200.) + power * 34.);
+        if !flick {
+            // 旋回では接線の先へ飛んで弧の外へ離れる。ときどき小さな滴がちぎれる。
+            let outward = Point(-heading.1, heading.0) * bend.signum();
+            let axis =
+                heading * (0.46 + 0.46 * self.random()) + outward * (0.20 + 0.47 * self.random());
+            let range = 0.22 + 0.72 * self.random();
+            let size = 1.75 + 3.12 * self.random().powi(2);
+            let drop = Drop {
+                born: time,
+                origin: p,
+                throw: axis * (reach * range),
+                flight: cfg.trail.lifetime.min(0.25) * (0.14 + 0.19 * range),
+                radius: scale * width * size,
+                alpha: strength * (0.75 + 0.25 * flowing),
+                life: cfg.trail.lifetime * (0.62 + 0.32 * self.random()),
+            };
+            if self.random() < 0.36 {
+                self.emit(Drop {
+                    radius: drop.radius * 0.50,
+                    throw: drop.throw * 1.27,
+                    flight: drop.flight * 1.15,
+                    ..drop
+                });
+            }
+            self.emit(drop);
+            return;
+        }
         let aim = incoming + side * (bend * 0.46);
-        let reach = scale * width * (19. + 0.022 * speed.min(4200.) + power * 34.);
-        let count = 4 + (force * 3.) as usize;
+        let count = 5 + (force * 4.) as usize;
         for i in 0..count {
             // 墨の塊、その手前のちぎれた滴、遠くまで飛ぶ細かい飛沫を同じ方向にまとめる。
             let (range, size, spread) = match i {
@@ -137,11 +201,15 @@ impl Marks {
                 alpha: strength,
                 life: cfg.trail.lifetime * (0.81 + 0.19 * self.random()),
             };
-            if self.live.len() == MAX_SPARKS {
-                self.live.pop_front();
-            }
-            self.live.push_back(drop);
+            self.emit(drop);
         }
+    }
+
+    fn emit(&mut self, drop: Drop) {
+        if self.live.len() == MAX_SPARKS {
+            self.live.pop_front();
+        }
+        self.live.push_back(drop);
     }
 
     pub fn sample(&mut self, kind: Kind, now: f64) -> &[Spark] {
@@ -179,7 +247,7 @@ mod tests {
                     assert!(marks.live.is_empty());
                 }
             }
-            assert!((4..=7).contains(&marks.live.len()));
+            assert!((5..=9).contains(&marks.live.len()));
             let m = &marks.live[0];
             for d in &marks.live {
                 assert_eq!(d.born, m.born);
@@ -189,6 +257,45 @@ mod tests {
             let b = m.sample(m.born + 0.16).unwrap();
             assert!(a.pos.0 > 600. && a.pos == b.pos && b.radius > a.radius);
             assert!(marks.sample(Kind::Ink, 0.6).is_empty());
+        }
+    }
+
+    #[test]
+    fn circles_shed_along_the_arc_without_replaying_the_reversal_burst() {
+        let mut cfg = Preset::default();
+        cfg.select(Kind::Ink);
+        cfg.trail.lifetime = 0.5;
+        for hz in [125, 1000, 8000] {
+            for seconds in [0.21, 0.36, 0.54] {
+                let mut marks = Marks::default();
+                let mut sectors = [false; 12];
+                let mut emitted = 0;
+                for i in 0..=(hz as f64 * seconds * 2.) as usize {
+                    let t = i as f64 / hz as f64;
+                    let theta = (t / seconds * std::f64::consts::TAU) as f32;
+                    let radial = Point(theta.cos(), theta.sin());
+                    let p = radial * 180.;
+                    if i % 5 == 0 {
+                        marks.sample(Kind::Ink, t);
+                    }
+                    let n = marks.live.len();
+                    marks.push(Point(p.0.round(), p.1.round()), t, 1., 0., &cfg);
+                    if t < seconds {
+                        continue;
+                    }
+                    assert!(marks.last_flick.is_none(), "{hz} Hz, {seconds} s");
+                    if marks.live.len() > n {
+                        assert!(marks.live.len() - n <= 2);
+                        assert!(dot(marks.live.back().unwrap().throw, radial) > 0.);
+                        sectors[((t / seconds).fract() * 12.) as usize] = true;
+                        emitted += 1;
+                    }
+                }
+                assert!(
+                    sectors.iter().all(|x| *x) && emitted >= 22,
+                    "{hz} Hz, {seconds} s: {sectors:?}, {emitted}"
+                );
+            }
         }
     }
 

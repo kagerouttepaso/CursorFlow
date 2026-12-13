@@ -26,6 +26,45 @@ fn preset_cards_are_distinct() -> Result<()> {
     Ok(())
 }
 #[test]
+fn silk_reflection_moves_between_the_edges_even_when_the_outline_is_fixed() -> Result<()> {
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    cfg.select(crate::config::Kind::Silk);
+    let mut effect = cfg.compose(&Motion::default().frame(0., &cfg), &mut vec![]);
+    effect.opacity = 1.;
+    // まっすぐ広げた絹。縁と折り目の線が届かない内側で光沢の位置を比較する。
+    const N: usize = MAX_SEGMENTS / 3;
+    let mut knots = [Knot::default(); MAX_SEGMENTS + 1];
+    for i in 0..=N {
+        let u = i as f32 / N as f32;
+        for (j, y) in [(i, 8.), (2 * N - i, 40.), (2 * N + i, 72.)] {
+            knots[j] = Knot {
+                pos: Point(16. + 192. * u, y),
+                u,
+                radius: 3.,
+            };
+        }
+    }
+    let mut c = Constants::scene(&effect, &knots);
+    c.frame[0] = [0., 0., 1. / 224., 1. / 80.];
+    c.quad = [0., 0., 224., 80.];
+    let mut peaks = vec![];
+    for phase in [0., std::f32::consts::FRAC_PI_2] {
+        c.curtain[2] = phase;
+        let image = pixels(&gpu, &c, 224, 80)?;
+        let mut peak = (0, 0);
+        for y in (13..36).chain(45..68) {
+            let a = image[(y * 224 + 64) * 4 + 3];
+            assert!(a > 64);
+            peak = peak.max((a, y));
+        }
+        peaks.push(peak.1);
+    }
+    assert!(peaks[0].abs_diff(peaks[1]) > 8);
+    Ok(())
+}
+
+#[test]
 fn shake_only_dims_the_background_even_when_stopping() -> Result<()> {
     let gpu = Pipeline::new()?;
     let mut c = Constants::new(&[]);
