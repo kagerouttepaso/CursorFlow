@@ -1,5 +1,6 @@
 pub mod comet;
 pub mod marks;
+mod materials;
 mod silk;
 
 use crate::{
@@ -62,6 +63,9 @@ impl Style {
             Kind::Aurora => ([0.20, 1., 0.74], [0.44, 0.20, 0.98]),
             Kind::Comet => ([1., 0.76, 0.30], [1., 0.23, 0.06]),
             Kind::Ink => ([0.48, 0.55, 1.], [0.07, 0.07, 0.32]),
+            Kind::Wake => ([0.19, 0.92, 0.95], [0.035, 0.29, 0.64]),
+            Kind::Mercury => ([0.75, 0.85, 0.97], [0.11, 0.15, 0.24]),
+            Kind::Arc => ([0.68, 0.51, 1.], [0.21, 0.09, 0.93]),
         };
         if let Some(color) = rgb {
             core = color.map(|v| v as f32 / 255.);
@@ -88,11 +92,15 @@ impl Style {
                 Kind::Aurora => 1.12,
                 Kind::Comet => 2.0,
                 Kind::Ink => 1.15,
+                Kind::Wake | Kind::Mercury | Kind::Arc => 1.,
             },
             boost_width: match kind {
                 Kind::Ink => 0.88,
                 Kind::Aurora => 1.14,
                 Kind::Silk => 1.32,
+                Kind::Wake => 0.48,
+                Kind::Mercury => 0.85,
+                Kind::Arc => 1.12,
                 _ => 1.55,
             },
             pre_glow: 0.36,
@@ -170,6 +178,9 @@ impl Preset {
             match self.kind {
                 Kind::Silk => silk::weave(out, motion, width, self.trail.lifetime),
                 Kind::Ink => ink_pressure(out, motion.scale, self.trail.lifetime),
+                Kind::Wake | Kind::Mercury | Kind::Arc => {
+                    materials::shape(self, motion, width, out)
+                }
                 _ => {}
             }
         }

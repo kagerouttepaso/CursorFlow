@@ -14,10 +14,22 @@ pub enum Kind {
     Aurora,
     Comet,
     Ink,
+    Wake,
+    Mercury,
+    Arc,
 }
 
 impl Kind {
-    pub const ALL: [Self; 5] = [Self::Flow, Self::Silk, Self::Aurora, Self::Comet, Self::Ink];
+    pub const ALL: [Self; 8] = [
+        Self::Flow,
+        Self::Silk,
+        Self::Aurora,
+        Self::Comet,
+        Self::Ink,
+        Self::Wake,
+        Self::Mercury,
+        Self::Arc,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -26,6 +38,9 @@ impl Kind {
             Self::Aurora => "Aurora",
             Self::Comet => "Comet",
             Self::Ink => "Ink",
+            Self::Wake => "Wake",
+            Self::Mercury => "Mercury",
+            Self::Arc => "Arc",
         }
     }
 
@@ -36,6 +51,9 @@ impl Kind {
             Self::Aurora => "動きに沿って傾く光の幕",
             Self::Comet => "星の粒をまとう彗星",
             Self::Ink => "筆の勢いで墨が弾ける",
+            Self::Wake => "左右に広がり、重なり合う引き波",
+            Self::Mercury => "伸びては粒に分かれる液体金属",
+            Self::Arc => "枝分かれし、軌跡を結ぶ稲妻",
         }
     }
 }
@@ -450,6 +468,12 @@ fn legacy_flow_and_individual_colors_survive_switches_and_restart() {
     cfg.set_color(Color::Fixed([8, 115, 199]));
     cfg.select(Kind::Comet);
     cfg.set_color(Color::SystemComplement);
+    cfg.select(Kind::Wake);
+    cfg.set_color(Color::Fixed([22, 198, 201]));
+    cfg.select(Kind::Mercury);
+    cfg.trail.half_width = 12.4;
+    cfg.select(Kind::Arc);
+    cfg.set_color(Color::SystemComplement);
     cfg.select(Kind::Ink);
     cfg.set_color(Color::Fixed([81, 84, 98]));
     cfg.set_color(Color::System);
@@ -463,6 +487,12 @@ fn legacy_flow_and_individual_colors_survive_switches_and_restart() {
     loaded.set_accent([65, 32, 105]);
     assert_eq!(loaded.rgb(), [65, 32, 105]);
     assert_eq!(loaded.fixed_rgb(), Some([81, 84, 98]));
+    loaded.select(Kind::Wake);
+    assert_eq!(loaded.rgb(), [22, 198, 201]);
+    loaded.select(Kind::Mercury);
+    assert_eq!(loaded.trail.half_width, 12.4);
+    loaded.select(Kind::Arc);
+    assert_eq!(loaded.rgb(), complement([65, 32, 105]));
     loaded.select(Kind::Comet);
     assert_eq!(loaded.color(), Color::SystemComplement);
     assert_eq!(loaded.rgb(), complement([65, 32, 105]));

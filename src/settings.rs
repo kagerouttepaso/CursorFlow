@@ -16,7 +16,9 @@ use windows::{
         UI::{
             Controls::{Dialogs::*, *},
             HiDpi::*,
-            Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_LEFT, VK_RETURN, VK_RIGHT},
+            Input::KeyboardAndMouse::{
+                EnableWindow, SetFocus, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -33,7 +35,10 @@ const TBM_GETPOS: u32 = WM_USER;
 const METER: usize = 1;
 
 const WIDTH: i32 = 816;
-const HEIGHT: i32 = 568;
+const COLUMNS: usize = 4;
+const CARD_STEP: i32 = 118;
+const EXTRA: i32 = (Kind::ALL.len().div_ceil(COLUMNS) as i32 - 1) * CARD_STEP;
+const HEIGHT: i32 = 568 + EXTRA;
 const HEADING: usize = 110;
 const NOTE: usize = 111;
 const VALUE: usize = 112;
@@ -279,8 +284,11 @@ impl Panel {
         self.child(label, "プリセット", plain, HEADING, [25, 15, 196, 30])?;
         self.description = self.child(label, "", RIGHT, NOTE, [230, 21, 562, 24])?;
         for (i, kind) in Kind::ALL.iter().enumerate() {
-            self.button(CARD + i, kind.name(), [24 + 156 * i as i32, 55, 144, 104])?;
+            let x = 24 + 195 * (i % COLUMNS) as i32;
+            let y = 55 + CARD_STEP * (i / COLUMNS) as i32;
+            self.button(CARD + i, kind.name(), [x, y, 183, 108])?;
         }
+        let below_cards = self.controls.len();
         self.child(label, "", OWNER_DRAW, RULE, [24, 211, 768, 1])?;
         self.button(LOCAL, "このプリセット", [24, 170, 158, 42])?;
         self.button(COMMON, "共通設定", [182, 170, 118, 42])?;
@@ -343,6 +351,9 @@ impl Panel {
             [25, 523, 494, 24],
         )?;
         self.button(RESET, "このプリセットを初期化", [562, 515, 230, 36])?;
+        for (_, rect) in &mut self.controls[below_cards..] {
+            rect[1] += EXTRA;
+        }
         self.page(false)?;
         self.layout(None)
     }
@@ -596,6 +607,16 @@ impl Panel {
                 let target = if key == VK_RETURN.0 && (group.is_some() || id == PICK || id == RESET)
                 {
                     Some(id)
+                } else if (CARD..CARD + Kind::ALL.len()).contains(&id)
+                    && (key == VK_UP.0 || key == VK_DOWN.0)
+                {
+                    let count = Kind::ALL.len();
+                    let step = if key == VK_UP.0 {
+                        count - COLUMNS
+                    } else {
+                        COLUMNS
+                    };
+                    Some(CARD + (id - CARD + step) % count)
                 } else if let Some((start, count)) = group
                     && (key == VK_LEFT.0 || key == VK_RIGHT.0)
                 {

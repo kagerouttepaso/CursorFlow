@@ -26,6 +26,49 @@ fn preset_cards_are_distinct() -> Result<()> {
     Ok(())
 }
 #[test]
+fn wake_opens_away_from_the_pointer_and_mercury_separates_at_speed() -> Result<()> {
+    use crate::config::Kind;
+    let gpu = Pipeline::new()?;
+    let render = |kind, speed: f32| {
+        let mut cfg = Preset::default();
+        cfg.select(kind);
+        let mut m = Motion::default();
+        for i in 0..=400 {
+            m.push(
+                Point(430. - (400 - i) as f32 * speed, 88.),
+                i as f64 * 0.001,
+                1.,
+                &cfg,
+            );
+        }
+        let mut knots = Vec::new();
+        let frame = cfg.compose(&m.frame(0.4, &cfg), &mut knots);
+        let mut c = Constants::scene(&frame, &knots);
+        c.frame[0] = [0., 0., 1. / 480., 1. / 176.];
+        c.quad = [0., 0., 480., 176.];
+        pixels(&gpu, &c, 480, 176)
+    };
+    let wake = render(Kind::Wake, 2.)?;
+    let spread = |x: usize| {
+        (0usize..176)
+            .filter(|&y| wake[(y * 480 + x) * 4 + 3] > 70)
+            .map(|y| y.abs_diff(88))
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(spread(380) > 0 && spread(210) > spread(380) + 7);
+    let fast = render(Kind::Mercury, 3.)?;
+    let slow = render(Kind::Mercury, 0.52)?;
+    let occupied = |pixels: &[u8], x: usize| (0..176).any(|y| pixels[(y * 480 + x) * 4 + 3] > 50);
+    assert!((375..430).all(|x| occupied(&slow, x)));
+    assert!((80..265).any(|x| !occupied(&fast, x)));
+    assert!((80..265).any(|x| occupied(&fast, x)));
+    // 液滴から離れた場所に描画用の矩形が出ないこと。
+    assert!((0..480).all(|x| fast[(60 * 480 + x) * 4 + 3] == 0));
+    Ok(())
+}
+
+#[test]
 fn silk_reflection_moves_between_the_edges_even_when_the_outline_is_fixed() -> Result<()> {
     let gpu = Pipeline::new()?;
     let mut cfg = Preset::default();

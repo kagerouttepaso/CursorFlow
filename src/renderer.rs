@@ -414,6 +414,9 @@ impl Pipeline {
                 pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS2")))?,
                 pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS3")))?,
                 pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS4")))?,
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS5")))?,
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS6")))?,
+                pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS7")))?,
             ];
             device.CreateVertexShader(
                 include_bytes!(concat!(env!("OUT_DIR"), "/screenVS")),

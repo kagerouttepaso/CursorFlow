@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:CursorFlow.manifest");
     println!("cargo:rerun-if-changed=src/light.hlsl");
+    println!("cargo:rerun-if-changed=src/materials.hlsl");
     println!("cargo:rerun-if-env-changed=FXC");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let fxc = env::var_os("FXC")
@@ -100,7 +101,7 @@ END
     ] {
         compile(entry, profile, entry, 0);
     }
-    for kind in 0..5 {
+    for kind in 0..8 {
         compile("ribbonPS", "ps_5_0", &format!("ribbonPS{kind}"), kind);
     }
 }

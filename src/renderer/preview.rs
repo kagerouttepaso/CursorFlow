@@ -26,6 +26,9 @@ pub(super) fn previews(gpu: &Pipeline, cfg: &Preset) -> Result<Vec<Vec<u8>>> {
                 Kind::Silk => (1.55, 59., 22.),
                 Kind::Aurora => (1.0, 81., 18.),
                 Kind::Ink => (1.15, 60., 19.),
+                Kind::Wake => (1.1, 60., 17.),
+                Kind::Mercury => (1.0, 60., 23.),
+                Kind::Arc => (1.05, 60., 18.),
                 _ => (2., 59., 26.),
             };
             let path = |u: f32| Point(232. - 248. * u, y + amplitude * (u * 7.2 - 0.48).sin());
@@ -39,7 +42,10 @@ pub(super) fn previews(gpu: &Pipeline, cfg: &Preset) -> Result<Vec<Vec<u8>>> {
                 locating: false,
                 controls: Some(std::array::from_fn(|i| path((i + 1) as f32 / LINKS as f32))),
             };
-            if matches!(kind, Kind::Aurora | Kind::Ink) {
+            if matches!(
+                kind,
+                Kind::Aurora | Kind::Ink | Kind::Wake | Kind::Mercury | Kind::Arc
+            ) {
                 sample.trail.lifetime = 0.245;
             }
             let frame = sample.compose(&motion, &mut knots);

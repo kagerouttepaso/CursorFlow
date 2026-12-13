@@ -251,6 +251,10 @@ float4 sparkPS(SparkVertex v) : SV_Target {
 #endif
 static const uint kind = RIBBON_KIND;
 
+#if RIBBON_KIND >= 5
+#include "materials.hlsl"
+#endif
+
 float4 shadeTrail(float best, float u, float across, float widthPx, uint segment) {
     float r2 = saturate(1-best);
     float glow = exp2((-6.7+3.6*energy)*r2)*smoothstep(0,0.4,best);
@@ -317,6 +321,9 @@ float4 ribbonPS(float4 pos : SV_Position, nointerpolation uint group : TEXCOORD0
     float2 p = pos.xy + origin + viewportOffset;
     float4 own = bounds[group];
     if (any(p < own.xy) || any(p > own.zw)) discard;
+#if RIBBON_KIND >= 5
+    return materialPS(p,group,mask);
+#else
     float best = 0, u = 0, across = 0, widthPx=0;
     float4 layers = 0;
     float last = 0;
@@ -367,6 +374,7 @@ float4 ribbonPS(float4 pos : SV_Position, nointerpolation uint group : TEXCOORD0
     [branch] if (best <= 0) return 0;
     // 乗算済みの各成分の最大値を一度だけ合成し、重なった分の白飛びを防ぐ。
     return max(layers,shadeTrail(best,u,across,widthPx,segment));
+#endif
 }
 
 float4 screenVS(uint id : SV_VertexID) : SV_Position {

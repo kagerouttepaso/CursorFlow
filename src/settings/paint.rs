@@ -225,20 +225,20 @@ pub(super) fn draw(item: &DRAWITEMSTRUCT) {
         fill(dc, &r, blend(normal(), 9));
         fill(dc, &rect(0, 0, w * value as i32 / 100, h), accent());
     } else if (CARD..CARD + Kind::ALL.len()).contains(&id) {
-        let px = |n: i32| (n * w + 72) / 144;
+        let px = |n: i32| (n * w + 91) / 183;
         let b = if strong { px(2) } else { px(1).max(1) };
         plate(dc, r, px(18), paper, background(), (frame, b));
-        preview(dc, rect(px(8), px(8), w - px(8) * 2, px(60)), id - CARD);
+        preview(dc, rect(px(8), px(7), w - px(8) * 2, px(69)), id - CARD);
         title(
             dc,
             hwnd,
-            rect(px(13), px(68), w - px(26), h - px(68)),
+            rect(px(13), px(76), w - px(26), h - px(76)),
             ink,
             DT_LEFT,
         );
         if chosen {
             let dot = px(10);
-            shape(dc, rect(w - px(24), px(81), dot, dot), dot, accent(), paper);
+            shape(dc, rect(w - px(24), px(87), dot, dot), dot, accent(), paper);
         }
     } else if id == LOCAL || id == COMMON {
         let bar = (h * 3 / 42).max(1);
