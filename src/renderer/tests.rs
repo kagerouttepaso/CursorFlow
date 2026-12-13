@@ -77,6 +77,35 @@ fn slow_strokes_and_stopping_do_not_fold_the_pattern_around_the_cursor() {
 }
 
 #[test]
+fn aurora_has_no_gaps_between_the_fast_stroke_and_its_curtain() -> Result<()> {
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    cfg.select(crate::config::Kind::Aurora);
+    // 9,000 px/s で横切る。幕の裾から 12 px 上までを、移動方向に沿って調べる。
+    let mut motion = Motion::default();
+    for i in 0..=300 {
+        motion.push(
+            Point(1600. - 9. * (300 - i) as f32, 90.),
+            i as f64 * 0.001,
+            1.,
+            &cfg,
+        );
+    }
+    let mut knots = vec![];
+    let frame = cfg.compose(&motion.frame(0.3, &cfg), &mut knots);
+    let mut c = Constants::scene(&frame, &knots);
+    c.frame[0] = [0., 0., 1. / 1640., 1. / 120.];
+    c.quad = [0., 0., 1640., 120.];
+    let data = pixels(&gpu, &c, 1640, 120)?;
+    for y in 78..=90 {
+        for x in 650..1150 {
+            assert!(data[(y * 1640 + x) * 4 + 3] > 32, "光の切れ目 {x},{y}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn comet_sparks_keep_moving_beyond_the_ribbon_and_expire() -> Result<()> {
     let gpu = Pipeline::new()?;
     let mut cfg = Preset::default();

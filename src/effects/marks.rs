@@ -6,70 +6,51 @@ use super::{
 use crate::limits::MAX_SPARKS;
 use std::collections::VecDeque;
 
-// 進行中の帯から離れ、通過した場所に残る光と墨。Comet と同じ描画バッファを使う。
 #[derive(Default)]
 pub struct Marks {
     comet: Comet,
     last: Option<(Point, f64)>,
-    velocity: Point,
-    fraction: f32,
-    phase: f32,
+    nib: Point,
+    momentum: Point,
+    last_flick: Option<(f64, Point)>,
     seed: u32,
-    live: VecDeque<Mark>,
+    live: VecDeque<Drop>,
     visible: Vec<Spark>,
 }
 
-struct Mark {
+struct Drop {
     born: f64,
     origin: Point,
     life: f32,
     alpha: f32,
     radius: f32,
-    shape: Shape,
+    throw: Point,
+    flight: f32,
 }
 
-enum Shape {
-    Curtain { height: f32, lean: f32, hue: f32 },
-    Ink { throw: Point, flight: f32 },
-}
-
-impl Mark {
+impl Drop {
     fn sample(&self, now: f64) -> Option<Spark> {
         let age = (now - self.born) as f32;
         let u = age / self.life;
         if !(0.0..1.).contains(&u) {
             return None;
         }
-        let fade = self.alpha * (1. - smooth((u - 0.28) / 0.72));
-        match self.shape {
-            Shape::Curtain { height, lean, hue } => {
-                // 幕の足は通過点に留まり、光の上端が先に伸びる。消え際に裾も浮かぶ。
-                let rise = height * (0.12 + 0.88 * smooth(u / 0.56));
-                let axis = Point(lean, -1.) * (1. / (1. + lean * lean).sqrt());
-                Some(Spark {
-                    pos: self.origin + axis * (0.5 * rise + height * 0.26 * u * u * u),
-                    axis,
-                    radius: self.radius,
-                    stretch: 0.5 * rise / self.radius,
-                    alpha: fade * smooth(u / 0.12),
-                    glint: hue,
-                })
-            }
-            Shape::Ink { throw, flight } => {
-                // 払いの方向へ細長く飛んで着地し、中心を動かさずに染みが広がる。
-                let t = (age / flight).min(1.);
-                let soak = smooth((age - flight) / (0.65 * (self.life - flight)));
-                Some(Spark {
-                    pos: self.origin + throw * (t * (2. - t)),
-                    axis: throw * (1. / throw.len().max(0.001)),
-                    radius: self.radius * (0.50 + 0.50 * t + 0.88 * soak),
-                    stretch: 1. + 2.7 * (1. - t).powi(2),
-                    alpha: fade * smooth(u / 0.055),
-                    glint: soak,
-                })
-            }
-        }
+        // 払いの方向へ細長く飛んで着地し、中心を動かさずに染みが広がる。
+        let t = (age / self.flight).min(1.);
+        let soak = smooth((age - self.flight) / (0.65 * (self.life - self.flight)));
+        Some(Spark {
+            pos: self.origin + self.throw * (t * (2. - t)),
+            axis: self.throw * (1. / self.throw.len().max(0.001)),
+            radius: self.radius * (0.50 + 0.50 * t + 0.75 * soak),
+            stretch: 1. + 0.56 * (1. - soak) + 3.6 * (1. - t).powi(2),
+            alpha: self.alpha * smooth(u / 0.05) * (1. - smooth((u - 0.35) / 0.65)),
+            glint: soak,
+        })
     }
+}
+
+fn dot(a: Point, b: Point) -> f32 {
+    a.0 * b.0 + a.1 * b.1
 }
 
 impl Marks {
@@ -81,7 +62,7 @@ impl Marks {
     pub fn push(&mut self, p: Point, time: f64, scale: f32, power: f32, cfg: &Preset) {
         match cfg.kind {
             Kind::Comet => return self.comet.push(p, time, scale, power, cfg),
-            Kind::Aurora | Kind::Ink => {}
+            Kind::Ink => {}
             _ => return,
         }
         let Some((prev, t)) = self.last else {
@@ -94,98 +75,73 @@ impl Marks {
         self.last = Some((p, time));
         let dt = (time - t) as f32;
         if dt > 0.05 || (!cfg.trail.enabled && power <= 0.) {
-            self.velocity = Point::default();
-            self.fraction = 0.;
+            self.nib = Point::default();
+            self.momentum = Point::default();
+            self.last_flick = None;
             return;
         }
-        let step = (p - prev) * (1. / scale);
-        let old = self.velocity;
-        self.velocity = old.lerp(step * (1. / dt.max(0.00005)), 1. - (-dt / 0.012).exp());
-        let speed = self.velocity.len();
-        let force = smooth((speed - 145.) / 1100.);
+        // ペン先より墨のほうが遅れて向きを変える。その差が開いた瞬間だけ墨を飛ばす。
+        let input = (p - prev) * (1. / (scale * dt.max(0.00005)));
+        self.nib = self.nib.lerp(input, 1. - (-dt / 0.006).exp());
+        self.momentum = self.momentum.lerp(input, 1. - (-dt / 0.047).exp());
+        let speed = self.momentum.len();
+        let tip_speed = self.nib.len();
+        if speed < 440. || tip_speed < 125. {
+            return;
+        }
+        let incoming = self.momentum * speed.recip();
+        let heading = self.nib * tip_speed.recip();
+        let turn = 1. - dot(incoming, heading);
+        let brake = 1. - tip_speed / speed;
+        // 直進では距離にも速さにも比例させない。勢いのある払いの急減速も拾う。
+        if turn < 0.043 && !(speed > 1050. && brake > 0.52) {
+            return;
+        }
+        if let Some((at, dir)) = self.last_flick
+            && (time - at < 0.113 || (time - at < 0.30 && dot(dir, incoming) > -0.36))
+        {
+            return;
+        }
+        self.last_flick = Some((time, incoming));
+        let force = smooth((speed - 440.) / 1750.);
         let width = (cfg.trail.half_width / 10.5).sqrt();
-        let light = if cfg.trail.enabled {
-            force.max(power)
+        let strength = if cfg.trail.enabled {
+            0.48 + 0.52 * force
         } else {
             power
         };
-        let distance = step.len();
-        let start = self.phase;
-        self.phase = (start + distance * 0.036) % std::f32::consts::TAU;
-        let curtain = cfg.kind == Kind::Aurora;
-        // 入力頻度に関係なく距離で発生させる。急旋回で失った速度の分だけ墨を飛ばす。
-        let amount = if curtain {
-            distance / (2.8 * width)
-        } else {
-            distance / (34. * width) + (old.len() - speed).max(0.) / 430.
-        };
-        let budget = if curtain { MAX_SPARKS } else { MAX_SPARKS / 2 };
-        let rate = amount.min(dt * budget as f32 / cfg.trail.lifetime);
-        if light < 0.01 || rate <= 0. {
-            return;
-        }
-        let mut next = 1. - self.fraction;
-        self.fraction = (self.fraction + rate).fract();
-        while next <= rate {
-            let f = next / rate;
-            next += 1.;
-            let mut mark = Mark {
-                born: t + (time - t) * f as f64,
-                origin: prev.lerp(p, f),
-                life: cfg.trail.lifetime,
-                radius: scale * width,
-                alpha: light,
-                shape: if curtain {
-                    let phase = start + f * distance * 0.036;
-                    let fold = 0.5 + 0.5 * (phase + 0.7 * (2. * phase).sin()).sin();
-                    let height = (24. + 46. * fold + 16. * self.random())
-                        * (0.56 + 0.44 * force + 0.55 * power);
-                    Shape::Curtain {
-                        height: height * scale * width,
-                        lean: 0.16 + 0.13 * (phase + 1.).cos(),
-                        hue: fold,
-                    }
-                } else {
-                    let forward = self.velocity * (1. / speed.max(1.));
-                    let side = Point(-forward.1, forward.0);
-                    let sweep = (self.random() - 0.5) * 2.;
-                    let throw = forward * (4. + 0.009 * speed.min(5400.) * self.random())
-                        + side * (sweep * (13. + 26. * force + 40. * power));
-                    Shape::Ink {
-                        throw: throw * (width * scale),
-                        flight: cfg.trail.lifetime.min(0.235) * (0.17 + 0.24 * self.random()),
-                    }
-                },
+        let side = Point(-incoming.1, incoming.0);
+        let bend = -dot(heading, side);
+        let aim = incoming + side * (bend * 0.46);
+        let reach = scale * width * (19. + 0.022 * speed.min(4200.) + power * 34.);
+        let count = 4 + (force * 3.) as usize;
+        for i in 0..count {
+            // 墨の塊、その手前のちぎれた滴、遠くまで飛ぶ細かい飛沫を同じ方向にまとめる。
+            let (range, size, spread) = match i {
+                0 => (0.72, 7.1, 0.),
+                1 => (0.39, 4.1, 0.055),
+                2 => (1.12, 2.4, 0.08),
+                _ => (
+                    0.38 + self.random() * 0.9,
+                    1.45 + self.random() * 1.85,
+                    0.26,
+                ),
             };
-            if curtain {
-                // 大きく振って発生数の上限に達しても、隣の光とつながる幅を確保する。
-                mark.radius *= 7.5 * (amount / rate).clamp(1., 2.5);
-                mark.alpha *= 0.38 + 0.38 * self.random();
-            } else {
-                mark.radius *= 1.7 + 6.4 * self.random().powi(2) + power;
-                // 大きな一滴のすぐ先に小さな飛沫を残す。
-                if mark.radius > 4. * width * scale
-                    && let Shape::Ink { throw, flight } = mark.shape
-                {
-                    self.emit(Mark {
-                        radius: 0.43 * mark.radius,
-                        shape: Shape::Ink {
-                            throw: throw * 1.47,
-                            flight: flight * 1.18,
-                        },
-                        ..mark
-                    });
-                }
+            let lateral = (2. * self.random() - 1.) * spread;
+            let drop = Drop {
+                born: time,
+                origin: p,
+                throw: (aim * range + side * lateral) * reach,
+                flight: cfg.trail.lifetime.min(0.25) * (0.17 + 0.16 * range),
+                radius: scale * width * size * (0.82 + 0.36 * self.random()),
+                alpha: strength,
+                life: cfg.trail.lifetime * (0.81 + 0.19 * self.random()),
+            };
+            if self.live.len() == MAX_SPARKS {
+                self.live.pop_front();
             }
-            self.emit(mark);
+            self.live.push_back(drop);
         }
-    }
-
-    fn emit(&mut self, mark: Mark) {
-        if self.live.len() == MAX_SPARKS {
-            self.live.pop_front();
-        }
-        self.live.push_back(mark);
     }
 
     pub fn sample(&mut self, kind: Kind, now: f64) -> &[Spark] {
@@ -210,55 +166,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curtains_rise_while_landed_ink_spreads_in_place() {
-        for kind in [Kind::Ink, Kind::Aurora] {
-            let mut cfg = Preset::default();
-            cfg.select(kind);
+    fn ink_flicks_once_forward_on_reversal_then_spreads_in_place() {
+        let mut cfg = Preset::default();
+        cfg.select(Kind::Ink);
+        for hz in [125, 1000, 8000] {
             let mut marks = Marks::default();
-            for i in 0..=150 {
-                marks.push(Point(i as f32 * 2., 50.), i as f64 * 0.001, 1., 0., &cfg);
+            for i in 0..=hz * 3 / 10 {
+                let t = i as f64 / hz as f64;
+                let x = 3000. * (0.20 - (t - 0.20).abs()) as f32;
+                marks.push(Point(x, 50.), t, 1., 0., &cfg);
+                if t <= 0.2 {
+                    assert!(marks.live.is_empty());
+                }
             }
-            let m = marks.live.back().unwrap();
-            let a = m.sample(m.born + 0.12).unwrap();
-            let b = m.sample(m.born + 0.17).unwrap();
-            if kind == Kind::Ink {
-                assert!(a.pos != m.origin && a.pos == b.pos);
-                assert!(b.radius > a.radius);
-                assert_eq!(b.stretch, 1.);
-            } else {
-                assert!(b.pos.1 < a.pos.1 && a.pos.1 < m.origin.1);
-                assert!(b.alpha < a.alpha);
+            assert!((4..=7).contains(&marks.live.len()));
+            let m = &marks.live[0];
+            for d in &marks.live {
+                assert_eq!(d.born, m.born);
+                assert!(d.throw.0 > d.throw.1.abs());
             }
-            assert!(marks.sample(kind, 0.4).is_empty());
+            let a = m.sample(m.born + 0.11).unwrap();
+            let b = m.sample(m.born + 0.16).unwrap();
+            assert!(a.pos.0 > 600. && a.pos == b.pos && b.radius > a.radius);
+            assert!(marks.sample(Kind::Ink, 0.6).is_empty());
         }
     }
 
     #[test]
-    fn marks_are_quiet_at_low_speed_and_independent_of_refresh_rate() {
-        for kind in [Kind::Aurora, Kind::Ink] {
-            let mut cfg = Preset::default();
-            cfg.select(kind);
-            let (mut a, mut b) = (Marks::default(), Marks::default());
-            for i in 0..=800 {
-                let t = i as f64 * 0.001;
-                let x = if i <= 400 {
-                    i as f32 * 0.11
-                } else {
-                    44. + (i - 400) as f32 * 8.
-                };
-                for m in [&mut a, &mut b] {
-                    m.push(Point(x, 80.), t, 1., 0., &cfg);
-                }
-                if i == 400 {
-                    assert!(a.sample(kind, t).is_empty());
-                }
-                if i % 6 == 0 {
-                    a.sample(kind, t);
-                }
+    fn ink_stays_quiet_on_slow_circles_and_breaks_free_on_fast_curves() {
+        let mut cfg = Preset::default();
+        cfg.select(Kind::Ink);
+        for radius in [5., 180.] {
+            let mut marks = Marks::default();
+            for i in 0..=600 {
+                let a = i as f32 * 0.012;
+                marks.push(
+                    Point(a.cos(), a.sin()) * radius,
+                    i as f64 * 0.001,
+                    1.,
+                    0.,
+                    &cfg,
+                );
             }
-            let visible = a.sample(kind, 0.801);
-            assert!(!visible.is_empty() && visible.len() <= MAX_SPARKS);
-            assert_eq!(visible, b.sample(kind, 0.801));
+            assert_eq!(marks.live.is_empty(), radius == 5.);
         }
     }
 }

@@ -268,6 +268,7 @@ struct Constants {
     quad: [f32; 4],
     knots: [Knot; MAX_SEGMENTS + 1],
     bounds: [[f32; 4]; MAX_SEGMENTS / GROUP_SIZE],
+    curtain: [f32; 4],
 }
 
 impl Constants {
@@ -279,6 +280,7 @@ impl Constants {
             quad: [0.; 4],
             knots: [Knot::default(); MAX_SEGMENTS + 1],
             bounds: [[0.; 4]; MAX_SEGMENTS / GROUP_SIZE],
+            curtain: [0.; 4],
         };
         c.knots[..knots.len()].copy_from_slice(knots);
         c.frame[4][3] = knots.len().saturating_sub(1) as f32;
@@ -310,6 +312,7 @@ impl Constants {
         ];
         c.frame[3] = [style.core[0], style.core[1], style.core[2], frame.opacity];
         c.frame[4][..3].copy_from_slice(&style.edge);
+        c.curtain = [frame.curtain_height, frame.duration, frame.phase, 0.];
         c
     }
     fn extent(&self) -> Option<RECT> {
@@ -323,6 +326,14 @@ impl Constants {
                 bottom: b[3].ceil() as i32,
             })
             .reduce(union)
+            .map(|mut area| {
+                // 幕は本体の矩形を膨らませず、更新領域だけを上と左右へ広げる。
+                let h = self.curtain[0].ceil() as i32;
+                area.top -= h;
+                area.left -= h;
+                area.right += h;
+                area
+            })
     }
 }
 
@@ -332,6 +343,8 @@ struct Pipeline {
     context: ID3D11DeviceContext,
     clear: Option<ID3D11DeviceContext1>,
     ribbon_vs: ID3D11VertexShader,
+    curtain_vs: ID3D11VertexShader,
+    curtain_ps: ID3D11PixelShader,
     ribbon_ps: [ID3D11PixelShader; crate::config::Kind::ALL.len()],
     screen_vs: ID3D11VertexShader,
     screen_ps: ID3D11PixelShader,
@@ -374,11 +387,18 @@ impl Pipeline {
             let (mut ribbon_vs, mut screen_vs, mut screen_ps) = (None, None, None);
             let vs = include_bytes!(concat!(env!("OUT_DIR"), "/ribbonVS"));
             device.CreateVertexShader(vs, None, Some(&mut ribbon_vs))?;
+            let mut curtain_vs = None;
+            device.CreateVertexShader(
+                include_bytes!(concat!(env!("OUT_DIR"), "/curtainVS")),
+                None,
+                Some(&mut curtain_vs),
+            )?;
             let pixel = |bytes: &[u8]| -> Result<ID3D11PixelShader> {
                 let mut shader = None;
                 device.CreatePixelShader(bytes, None, Some(&mut shader))?;
                 Ok(shader.unwrap())
             };
+            let curtain_ps = pixel(include_bytes!(concat!(env!("OUT_DIR"), "/curtainPS")))?;
             let ribbon_ps = [
                 pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS0")))?,
                 pixel(include_bytes!(concat!(env!("OUT_DIR"), "/ribbonPS1")))?,
@@ -440,6 +460,8 @@ impl Pipeline {
                 context,
                 clear,
                 ribbon_vs: ribbon_vs.unwrap(),
+                curtain_vs: curtain_vs.unwrap(),
+                curtain_ps,
                 ribbon_ps,
                 screen_vs: screen_vs.unwrap(),
                 screen_ps: screen_ps.unwrap(),
@@ -511,6 +533,16 @@ impl Pipeline {
                 pass.draw(ctx, sparks)?;
             }
             if trail {
+                if frame.curtain[0] > 0. {
+                    ctx.VSSetShader(&self.curtain_vs, None);
+                    ctx.PSSetShader(&self.curtain_ps, None);
+                    ctx.DrawInstanced(
+                        6 * frame.frame[4][3] as u32,
+                        crate::limits::CURTAIN_ROWS as u32,
+                        0,
+                        0,
+                    );
+                }
                 ctx.VSSetShader(&self.ribbon_vs, None);
                 ctx.PSSetShader(&self.ribbon_ps[frame.frame[2][1] as usize], None);
                 let groups = (frame.frame[4][3] as usize).div_ceil(GROUP_SIZE);

@@ -9,6 +9,7 @@ cbuffer Frame : register(b0) {
     float4 box;
     float4 knots[MAX_SEGMENTS + 1];
     float4 bounds[MAX_SEGMENTS / GROUP_SIZE];
+    float4 curtain; // 最大高さ、軌跡の時間幅、揺れの位相、予備
 };
 
 // 帯を区間群ごとの矩形で描き、大円の内側や斜め移動時の広い空白を除外する。
@@ -53,6 +54,90 @@ float4 ribbonVS(uint id : SV_VertexID, out nointerpolation uint group : TEXCOORD
     return float4(xy * float2(2,-2) + float2(-1,1),0,1);
 }
 
+// 軌跡上の点と幕の上端を結ぶ。高速でも隣の区間と辺を共有し、
+// 折り返しで丸めた軌跡と、幕の立ち上がる位置がずれない。
+struct VeilPoint {
+    float2 p;
+    float3 uv;
+};
+
+VeilPoint veilPoint(uint i, uint row) {
+    float top = float(row)/CURTAIN_ROWS;
+    float4 k = knots[i];
+    float4 ahead = knots[max(0, (int)i-5)];
+    float4 behind = knots[min(i+5, (uint)segments)];
+    float dt = max(.0001, (behind.z-ahead.z)*curtain.y);
+    float2 velocity = (ahead.xy-behind.xy)/(dt*scale);
+    float speed = length(velocity);
+    float2 incoming = k.xy-behind.xy;
+    float2 outgoing = ahead.xy-k.xy;
+    float2 turn = incoming/(length(incoming)+4*scale)-outgoing/(length(outgoing)+4*scale);
+    float force = smoothstep(90,1260,speed);
+    float2 drift = velocity/(speed+1050);
+    // 加速すると流れに引かれ、反転時は直前の進行方向に上端が残る。
+    float lean = clamp(.84*drift.x + .42*drift.y + .52*turn.x + .16*turn.y,-.92,.92);
+    float age = k.z*curtain.y;
+    float wave = curtain.z-4.8*age;
+    float fold = .81+.12*sin(5*wave)+.07*sin(11*wave+.8);
+    float open = smoothstep(0,.20,k.z)*(1-smoothstep(.64,1,k.z));
+    float height = curtain.x * open * fold * (.48+.52*force);
+    float2 p = k.xy-origin+float2(lean*(.65+.35*top),-1)*height*top;
+    VeilPoint v;
+    v.p = p;
+    // 幕を真横から見る折り目では、面の向きが反転する前に光を弱める。
+    float face = abs(velocity.x + velocity.y*lean*(.65+.70*top)) / max(speed,1);
+    v.uv = float3(k.z,top,force*smoothstep(.10,.54,face));
+    return v;
+}
+
+// 高さと色は画面座標から直接求める。GPUの頂点補間に任せると、小さい
+// 描画領域を移動した時や、折り目の細い三角形で端数が1階調ずれる。
+struct VeilVertex {
+    float4 position : SV_Position;
+    nointerpolation float2 base : TEXCOORD0;
+    nointerpolation float3 uv : TEXCOORD1;
+    nointerpolation float3 dx : TEXCOORD2;
+    nointerpolation float3 dy : TEXCOORD3;
+};
+
+VeilVertex curtainVS(uint id : SV_VertexID, uint row : SV_InstanceID) {
+    uint i = id/6;
+    bool second = (id%6)>=3;
+    VeilPoint a = veilPoint(i+uint(second),row+uint(second));
+    VeilPoint b = veilPoint(i+1,row);
+    VeilPoint c = veilPoint(i,row+1);
+    float2 ab=b.p-a.p, ac=c.p-a.p;
+    float det=ab.x*ac.y-ab.y*ac.x;
+    float inv=abs(det)>.00001 ? 1./det : 0;
+    VeilVertex v;
+    float2 p = id%3==0 ? a.p : (id%3==1 ? b.p : c.p);
+    v.position = float4(p*inverseSize*float2(2,-2)+float2(-1,1),0,1);
+    v.base=a.p;
+    v.uv=a.uv;
+    v.dx=((b.uv-a.uv)*ac.y-(c.uv-a.uv)*ab.y)*inv;
+    v.dy=((c.uv-a.uv)*ab.x-(b.uv-a.uv)*ac.x)*inv;
+    return v;
+}
+
+float4 curtainPS(VeilVertex v) : SV_Target {
+    float2 d=v.position.xy+viewportOffset-v.base;
+    float3 uv = saturate(v.uv+d.x*v.dx+d.y*v.dy);
+    float u=uv.x, h=uv.y;
+    float wave = curtain.z - u*curtain.y*4.8;
+    float fold = .5 + .5*sin(12*wave+.84*sin(5*wave)+h*.85);
+    float wisp = .5 + .5*sin(42*wave+2.7*sin(13*wave)+h*.6);
+    float tint = smoothstep(.04,.74,h+.16*(1-fold));
+    float3 base = lerp(ice,hot,.24*(1-h));
+    float3 rgb = lerp(base,blue,tint);
+    float veil = .50+.31*fold+.19*wisp;
+    float a = veil*(1-smoothstep(.08,.85+.15*fold,h))*exp2(-1.04*h);
+    a *= smoothstep(0,.08,u)*(1-smoothstep(.42,.98,u))*uv.z*opacity;
+    // 折り返しで幅が1画素を切る三角形と、下端の段差をなじませる。
+    float2 span = abs(v.dx.xy) + abs(v.dy.xy);
+    a *= (1-smoothstep(.012,.054,span.x)) * smoothstep(0,max(.008,.75*span.y),h);
+    return float4(rgb*a,a);
+}
+
 // 粒は発生した時刻と速度を持ち、帯の外へ出た後も個別に描く。
 struct Spark {
     float2 center;
@@ -85,23 +170,12 @@ SparkVertex sparkVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
 }
 
 float4 sparkPS(SparkVertex v) : SV_Target {
-    [branch] if (presetIndex == 2) {
-        // 通過点から上へ、緑の裾、青い薄膜、紫の光芒の順でほどける。
-        float h = .5+.5*v.uv.x;
-        float x = v.uv.y;
-        float fold = v.light.y;
-        float haze = exp2(-5*x*x)*(1-smoothstep(.62,1,abs(x)));
-        float ray = exp2(-90*x*x);
-        float veil = (.48*haze+.60*ray)*smoothstep(0,.055,h)*(1-smoothstep(.08,1,h));
-        float3 tint = lerp(ice,blue,smoothstep(.02,.8,h+.27*(1-fold)));
-        tint = lerp(tint,hot,.30*ray*(1-h));
-        float a = veil*v.light.x;
-        return float4(tint*a,a);
-    }
     [branch] if (presetIndex == 4) {
         float2 uv = v.uv;
         float soak = v.light.y;
-        float r = length(uv) + soak*.055*sin(11*uv.x+4*uv.y)*sin(7*uv.y-3*uv.x);
+        // 着地するまでは前が丸く、筆先へ細く糸を引く。
+        uv.y *= 1 + (.45-.76*uv.x)*(1-soak);
+        float r = length(uv) + soak*.042*sin(11*uv.x+4*uv.y)*sin(7*uv.y-3*uv.x);
         float aa = min(.44,.55/v.light.z);
         float pigment = 1-smoothstep(.65-aa,.65+aa,r);
         float stain = (1-smoothstep(.40,1,r))*soak;
@@ -138,8 +212,8 @@ float4 shadeTrail(float best, float u, float across, float widthPx, uint segment
     float a = saturate(glow*(0.32+0.24*charge) + body*0.46 + core*0.22);
     float3 bright = lerp(ice,hot,charge*charge);
     float3 rgb = lerp(blue,bright,saturate(core*0.65+body*0.35+charge*glow*0.22));
-    float shape = kind==2 ? smoothstep(0,.08,u) : 1;
-    float focus = 1-shape*detail;
+    // 糸と幕は短くなっても光線に変えず、それぞれの形のまま消す。
+    float focus = kind==1 || kind==2 ? 0 : 1-detail;
     [branch] if (kind > 0 && best>0 && focus<1) {
         float peakAlpha = a;
         float3 peakColor = rgb;
@@ -147,20 +221,19 @@ float4 shadeTrail(float best, float u, float across, float widthPx, uint segment
         float taper = 1-smoothstep(.48,1,u);
         if (kind == 1) {
             // 3本の中心線は独立に動く。糸の芯を1画素程度まで保つ。
-            float w = max(.12,.83/max(widthPx,.01));
-            float thread = exp2(-r2/(w*w))*min(1,.17/w);
+            float w = max(.096,.83/max(widthPx,.01));
+            float thread = exp2(-r2/(w*w))*min(1,.19/w);
             uint strand = segment / (MAX_SEGMENTS / 3);
-            float sheen = strand==1 ? .96 : (strand==0 ? .32 : .08);
-            float3 silk = strand==2 ? lerp(blue,bright,.51) : bright;
-            a = saturate(.36*glow+.18*body+.90*thread)*taper*smoothstep(0,.16,best);
+            float sheen = .38+.32*sin(4*u+strand*2.0944);
+            float3 silk = strand==2 ? lerp(blue,bright,.70) : bright;
+            a = saturate(.17*glow+.13*body+.93*thread)*taper*smoothstep(0,.16,best);
             rgb = lerp(blue,silk,saturate(.15+body+.36*thread));
             rgb = lerp(rgb,hot,sheen*thread);
         } else if (kind == 2) {
-            // Aurora：幕の根元に明るい稜線を残す。
-            float ridge = exp2(-62*r2);
-            a = saturate(.42*glow+.28*body+.52*ridge)*taper;
-            rgb = lerp(blue,ice,saturate(.52+.48*body-.64*u));
-            rgb = lerp(rgb,hot,(.48+.30*energy)*ridge);
+            // Aurora：幕の裾だけを明るくして、折り目でも流れを見失わないようにする。
+            a = saturate(.44*glow+(.47+.16*charge)*exp2(-20*r2))*taper;
+            rgb = lerp(blue,ice,saturate(.58+.42*glow-.22*u));
+            rgb = lerp(rgb,hot,(.33+.26*energy)*body);
         } else if (kind == 3) {
             // Comet：熱い芯から細く引く尾と、周囲に散った星。
             float fire = exp2((-92+40*energy)*r2);

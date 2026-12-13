@@ -578,7 +578,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 input.read(now, |p, t| {
                     let scale = gpu.scale(p);
                     motion.push(p, t, scale, &cfg);
-                    if matches!(cfg.kind, Kind::Comet | Kind::Aurora | Kind::Ink) {
+                    if matches!(cfg.kind, Kind::Comet | Kind::Ink) {
                         marks.push(p, t, scale, motion.energy(t, &cfg), &cfg);
                     }
                 });

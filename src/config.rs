@@ -32,10 +32,10 @@ impl Kind {
     pub fn description(self) -> &'static str {
         match self {
             Self::Flow => "すっと消える一筋の光",
-            Self::Silk => "弧を描いてほどける絹糸",
-            Self::Aurora => "軌跡から立ち昇る光の幕",
+            Self::Silk => "風になびく三本の絹糸",
+            Self::Aurora => "動きに沿って傾く光の幕",
             Self::Comet => "星の粒をまとう彗星",
-            Self::Ink => "払うと墨が飛び、にじむ",
+            Self::Ink => "払いの先に墨が飛ぶ筆跡",
         }
     }
 }

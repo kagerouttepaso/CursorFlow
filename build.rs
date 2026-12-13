@@ -80,6 +80,7 @@ END
             .arg(format!("/DMAX_SEGMENTS={MAX_SEGMENTS}"))
             .arg(format!("/DMAX_SPARKS={MAX_SPARKS}"))
             .arg(format!("/DGROUP_SIZE={GROUP_SIZE}"))
+            .arg(format!("/DCURTAIN_ROWS={CURTAIN_ROWS}"))
             .arg(format!("/DRIBBON_KIND={kind}"))
             .arg("src/light.hlsl")
             .status()
@@ -88,6 +89,8 @@ END
     };
     for (entry, profile) in [
         ("ribbonVS", "vs_5_0"),
+        ("curtainVS", "vs_5_0"),
+        ("curtainPS", "ps_5_0"),
         ("sparkVS", "vs_5_0"),
         ("sparkPS", "ps_5_0"),
         ("screenVS", "vs_5_0"),

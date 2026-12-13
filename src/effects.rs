@@ -120,6 +120,9 @@ pub struct EffectFrame {
     pub opacity: f32,
     pub dim: f32,
     pub style: Style,
+    pub curtain_height: f32,
+    pub duration: f32,
+    pub phase: f32,
 }
 
 impl Preset {
@@ -165,7 +168,7 @@ impl Preset {
         let opacity = stroke(motion, width, out) * visible;
         if !out.is_empty() {
             match self.kind {
-                Kind::Silk => silk::weave(out, motion, width),
+                Kind::Silk => silk::weave(out, motion, width, self.trail.lifetime),
                 Kind::Ink => ink_pressure(out, motion.scale, self.trail.lifetime),
                 _ => {}
             }
@@ -181,6 +184,13 @@ impl Preset {
             opacity,
             dim: self.shake.dim,
             style: self.style,
+            curtain_height: if self.kind == Kind::Aurora && !out.is_empty() {
+                motion.scale * (self.trail.half_width / 10.5).sqrt() * (88. + 46. * charge)
+            } else {
+                0.
+            },
+            duration: 0.84 * self.trail.lifetime,
+            phase: (motion.time * 4.8 % std::f64::consts::TAU) as f32,
         }
     }
 }

@@ -47,7 +47,7 @@ pub(super) fn previews(gpu: &Pipeline, cfg: &Preset) -> Result<Vec<Vec<u8>>> {
             c.frame[0] = [0., 0., 1. / 256., 1. / 120.];
             c.quad = [0., 0., 256., 120.];
             let mut marks = crate::effects::marks::Marks::default();
-            if matches!(kind, Kind::Comet | Kind::Aurora | Kind::Ink) {
+            if matches!(kind, Kind::Comet | Kind::Ink) {
                 for i in 0..=160 {
                     let u = 1. - i as f32 / 160.;
                     marks.push(path(u), i as f64 * 0.001, motion.scale, 0., &sample);
