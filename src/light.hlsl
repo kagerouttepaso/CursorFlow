@@ -5,11 +5,12 @@ cbuffer Frame : register(b0) {
     float dim, presetIndex, charge, detail;
     float3 ice; float opacity;
     float3 blue; float segments;
-    float3 hot; float padding;
+    float3 hot; float particleScale;
     float4 box;
     float4 knots[MAX_SEGMENTS + 1];
     float4 bounds[MAX_SEGMENTS / GROUP_SIZE];
     float4 curtain; // 最大高さ、軌跡の時間幅、揺れの位相、予備
+    float4 pointer; // 操作点のデスクトップ座標、直近と軌跡全体の速度
 };
 
 // 帯を区間群ごとの矩形で描き、大円の内側や斜め移動時の広い空白を除外する。
@@ -202,6 +203,7 @@ struct SparkVertex {
 
 SparkVertex sparkVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     Spark s = sparks[instance];
+    s.radius *= particleScale;
     uint corner = vertex < 3 ? vertex : 5-vertex;
     if (vertex==5) corner=3;
     float2 uv = 2*float2(corner&1,corner>>1)-1;
@@ -232,6 +234,8 @@ float4 sparkPS(SparkVertex v) : SV_Target {
     }
     // 芯の輪郭は約1画素でなじませ、小さな粒にも明暗差を残す。
     float glint=v.light.y, radius=v.light.z;
+    // 瞬きの時刻は変えず、振った勢いで光条を太くし、芯のまわりにも光を広げる。
+    float flare = energy * glint;
     float r=length(v.uv);
     float coreRadius=max(.70,.14*radius);
     float edge=r*radius-coreRadius;
@@ -239,9 +243,11 @@ float4 sparkPS(SparkVertex v) : SV_Target {
     float fringe=1-smoothstep(.0,.95,edge);
     // 瞬いたときだけ、進行軸とその直交方向に細い光条を伸ばす。
     float crossDistance=min(abs(v.uv.x),abs(v.uv.y))*radius;
-    float rays=(1-smoothstep(.06,.92,crossDistance))*(1-smoothstep(.08,.96,r));
-    float alpha=saturate(.52*fringe+.68*pin+.08*exp2(-12*r*r)+1.25*glint*rays)*v.light.x;
-    float3 tint=lerp(lerp(blue,ice,.48),lerp(hot,1,.86*glint),saturate(pin+glint*rays));
+    float rays=(1-smoothstep(.06,.92+1.15*flare,crossDistance))*(1-smoothstep(.08+.18*flare,.96,r));
+    float halo=(.08+.32*flare)*exp2(-12*r*r);
+    float flash=glint+.65*flare;
+    float alpha=saturate(.52*fringe+.68*pin+halo+1.25*flash*rays)*v.light.x;
+    float3 tint=lerp(lerp(blue,ice,.48),lerp(hot,1,.86*glint),saturate(pin+flash*rays));
     return float4(tint*alpha,alpha);
 }
 

@@ -121,6 +121,7 @@ impl Marks {
                         ..drop
                     });
                 }
+                self.splinter(&drop, outward, power);
                 self.emit(drop);
             }
             Spray::Flick { aim, side } => {
@@ -147,6 +148,10 @@ impl Marks {
                         alpha: strength,
                         life: cfg.trail.lifetime * (0.81 + 0.19 * self.random()),
                     };
+                    if i < 3 {
+                        self.splinter(&drop, side, power);
+                        self.splinter(&drop, side * -1., power);
+                    }
                     self.emit(drop);
                 }
             }
@@ -247,6 +252,21 @@ impl Marks {
                 },
             ))
         }
+    }
+
+    // 大振りの間だけ主滴の脇に小滴を残す。主滴の乱数列と飛ぶ方向は変えない。
+    fn splinter(&mut self, drop: &Drop, side: Point, power: f32) {
+        if power <= 0. {
+            return;
+        }
+        self.emit(Drop {
+            throw: drop.throw * 0.80 + side * (drop.radius * (1.4 + 2.8 * power)),
+            radius: drop.radius * 0.45,
+            alpha: drop.alpha * power,
+            flight: drop.flight * 1.15,
+            life: drop.life * 0.84,
+            ..*drop
+        });
     }
 
     fn emit(&mut self, drop: Drop) {

@@ -374,6 +374,7 @@ impl Ribbon {
 
 // 描画方式に依存しない、指定時刻のカーソルと軌道・シェイクの状態。
 pub struct MotionFrame {
+    pub discharge: crate::effects::arc::Field,
     pub time: f64,
     pub center: Point,
     pub scale: f32,
@@ -386,6 +387,7 @@ pub struct MotionFrame {
 
 #[derive(Default)]
 pub struct Motion {
+    discharge: crate::effects::arc::Field,
     raw: Option<Sample>,
     ribbon: Option<Ribbon>,
     shake: Shake,
@@ -404,6 +406,11 @@ impl Motion {
         self.center = p;
         let delta = last.map_or(Point::default(), |s| p - s.p);
         self.raw = Some(head);
+        if cfg.kind == crate::config::Kind::Arc {
+            self.discharge.push(p, t, scale);
+        } else {
+            self.discharge.clear();
+        }
         self.shake.push(delta * (1. / scale), t, &cfg.shake);
         match (&mut self.ribbon, last) {
             (Some(band), Some(prev)) if t - prev.t < f64::from(cfg.trail.lifetime) => {
@@ -445,6 +452,7 @@ impl Motion {
 
     pub fn frame(&self, now: f64, cfg: &Preset) -> MotionFrame {
         let mut frame = MotionFrame {
+            discharge: self.discharge,
             time: now,
             center: self.center,
             scale: self.display_scale(now),

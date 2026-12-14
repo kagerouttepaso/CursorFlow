@@ -1,45 +1,34 @@
-// 3種類とも他の軌跡と同じ区間ごとの描画範囲を使う。
-// 画面座標で評価し、画面をまたいでも波の位相や金属の反射を一致させる。
+// Wake は左右の波頭、Mercury は液柱、Arc は発生地点に残る放電路を描く。
+// RGB は乗算済み。画面境界でも同じデスクトップ座標から評価する。
 
-#if RIBBON_KIND == 5
-// 水面の傾きは符号付きで足す。異なる通過の波が重なる場所では
-// 山と山は強まり、山と谷は打ち消し合う。
-float3 ripple(float d, float2 normal, float age, float amplitude) {
-    float width=max(.94,knots[0].w*.165);
-    float x=d/width;
-    float crest=exp2(-x*x)+.22*exp2(-.13*x*x);
-    float trough=exp2(-.33*(x+2.5)*(x+2.5));
-    float trail=exp2(-.74*(x+5.6)*(x+5.6));
-    float a=amplitude*(1-smoothstep(.26,1,age));
-    float slope=(crest-.61*trough+.47*trail)*a;
-    return float3(normal*slope,slope);
-}
-#elif RIBBON_KIND == 6
-// 球と球の間のくびれを滑らかにつなぐ。高さと法線を同時に合成する。
-float4 joinMetal(float4 surface, float2 delta, float radius) {
-    float depth=radius*radius-dot(delta,delta);
-    float softness=max(.1,.43*min(radius*radius,surface.w));
-    float h=saturate(.5+.5*(depth-surface.z)/softness);
-    // 遠い初期値からの線形補間で高さが丸め落ちるのを避ける。
-    float blend=min(h,1-h);
-    float z=max(surface.z,depth)+softness*blend*blend;
-    return float4(lerp(surface.xy,delta,h),z,lerp(surface.w,radius*radius,h));
+#if RIBBON_KIND == 6
+// 線分に沿って半径が変わる液柱。各画素で高さの二乗 r(t)^2-|p-c(t)|^2
+// が最大になる t を解析的に求め、球を等間隔に並べた凹凸を作らない。
+float4 column(float2 p,float4 a,float4 b) {
+    float2 v=b.xy-a.xy;
+    float ra=max(0,(a.w-1)/1.28), rb=max(0,(b.w-1)/1.28);
+    float dr=rb-ra;
+    float denom=dot(v,v)-dr*dr;
+    float t=denom>.00001 ? saturate((dot(p-a.xy,v)+ra*dr)/denom) : (rb>ra ? 1 : 0);
+    float2 d=p-lerp(a.xy,b.xy,t);
+    float r=lerp(ra,rb,t);
+    return float4(d,r*r-dot(d,d),r);
 }
 
 float4 mirror(float4 surface) {
-    float radius=sqrt(max(surface.w,.001));
-    float d=surface.z/(2.*radius);
-    float alpha=smoothstep(-.54,.54,d)*smoothstep(.15,1.25,radius)*opacity;
+    float r=max(.01,surface.w);
+    float d=surface.z/(2.*r);
+    float alpha=smoothstep(-.54,.54,d)*smoothstep(.15,1.12,r);
     float3 n=normalize(float3(surface.xy,sqrt(max(.001,surface.z))));
-    float3 r=reflect(float3(0,0,-1),n);
-    float sky=-r.y+.23*r.x;
+    float3 reflected=reflect(float3(0,0,-1),n);
+    float sky=-reflected.y+.23*reflected.x;
     float horizon=smoothstep(-.08,.12,sky);
     float3 silver=lerp(blue*.65,ice,horizon);
     silver*=.58+.42*(1-abs(sky));
     float strip=exp2(-72*(sky-.27)*(sky-.27));
     float rim=pow(1-saturate(n.z),2);
     float floorLight=exp2(-43*(sky+.71)*(sky+.71));
-    float spec=pow(saturate(dot(r,normalize(float3(-.56,-.57,.61)))),18);
+    float spec=pow(saturate(dot(reflected,normalize(float3(-.56,-.57,.61)))),18);
     float3 color=lerp(silver,hot,.78*strip)+ice*floorLight*.55;
     color=lerp(color,1,saturate(spec*1.3+rim*.94));
     return float4(saturate(color)*alpha,alpha);
@@ -47,17 +36,24 @@ float4 mirror(float4 surface) {
 #endif
 
 float4 materialPS(float2 p, uint group, uint mask) {
-#if RIBBON_KIND == 5
-    float3 wave=0;
-    float best=1e9, prev=1e9, age=0, force=0;
-    float2 normal=0;
-    uint last=0;
-    float margin=knots[0].w;
-    const float period=6.2831853/(4.8*19);
-#elif RIBBON_KIND == 6
-    float4 metal=float4(0,0,-1e12,1);
+    float fromTip=length(p-pointer.xy)/scale;
+#if RIBBON_KIND == 7
+    float tip=smoothstep(330,960,pointer.z);
+    float drive=max(max(smoothstep(245,920,pointer.z),charge),smoothstep(340,1350,pointer.w));
+    float clear=lerp(smoothstep(13,36,fromTip),1,tip);
 #else
+    // 中低速では余白を固定し、直近の速さで尾全体を明滅させない。
+    float gap=1-smoothstep(825,1575,pointer.z);
+    float clear=smoothstep(17*gap-4,25*gap+0.01,fromTip);
+#endif
     float4 light=0;
+#if RIBBON_KIND == 5
+    float margin=knots[0].w;
+    float crest=0, arcs=0, foam=0, rings=0;
+    // その画素を通る波の強さ、経過時間、波頭からの距離。
+    float3 earlier=0, interference=0;
+#elif RIBBON_KIND == 6
+    float4 metal=float4(0,0,-1e12,0);
 #endif
     [loop] while (mask!=0) {
         uint candidate=firstbitlow(mask);
@@ -69,69 +65,108 @@ float4 materialPS(float2 p, uint group, uint mask) {
             float4 a=knots[first];
             [loop] for(uint i=first+1;i<=min(first+GROUP_SIZE,(uint)segments);++i) {
                 float4 e=knots[i];
+                if(e.z<0) {
+#if RIBBON_KIND == 5
+                    float2 pos=p-e.xy;
+                    float radius=max(.01,e.w);
+                    float d=length(pos);
+                    if(e.z < -2.) {
+                        // 輪は中を塗らず、文字を狙う手元側にだけ広く余白を取る。
+                        float x=(d-radius+margin)/max(.66,.74*scale);
+                        float rim=exp2(-x*x)+.09*exp2(-.19*x*x);
+                        // 水面の反射を円周の一部に集め、輪全体が文字を覆うのを防ぐ。
+                        float sheen=dot(pos/max(d,.01),float2(-.6,-.8));
+                        float reflection=.59+.41*smoothstep(-.35,.97,sheen);
+                        rings=max(rings,(-2.-e.z)*rim*reflection*smoothstep(15,34,fromTip));
+                    } else {
+                        foam=max(foam,(1-smoothstep(.24*radius,.63*radius,d))*smoothstep(.1,2.,radius));
+                    }
+#elif RIBBON_KIND == 6
+                    float2 d=p-e.xy;
+                    float r=e.w*.78;
+                    float depth=r*r-dot(d,d);
+                    if(depth>metal.z) metal=float4(d,depth,r);
+#endif
+                    a=e;
+                    continue;
+                }
+#if RIBBON_KIND == 6
+                float4 s=column(p,a,e);
+                if(s.z>metal.z) metal=s;
+#elif RIBBON_KIND == 5
+                // 中心と半径が線形に動く円の族。距離 |p-c(t)|-r(t) が
+                // 最小になる t で、円周とその共通接線が一致する。
+                float2 v=e.xy-a.xy, rel=p-a.xy;
+                float l2=dot(v,v);
+                if(l2<1e-5) { a=e; continue; }
+                float dr=e.w-a.w;
+                // 伝播のほうが速い区間では、通過点に残した円だけを描く。
+                float wake=1-smoothstep(.38,.82,dr*rsqrt(l2));
+                if(wake<=0) { a=e; continue; }
+                float crossDist=abs(v.x*rel.y-v.y*rel.x);
+                float t=saturate((dot(rel,v)+dr*crossDist*rsqrt(max(1e-6,l2-dr*dr)))/l2);
+                float4 q=lerp(a,e,t);
+                float2 delta=p-q.xy;
+                float d=length(delta);
+                float r=q.w-margin;
+                float expansion=dr/max(.0001,(e.z-a.z)*curtain.y*scale);
+                float opening=smoothstep(14,92,expansion);
+                float band=lerp(.76*scale,.174*margin,smoothstep(.5,5,r/scale)*opening);
+                float x=(d-r)/band;
+                float fade=(1-smoothstep(.20,.97,q.z))*wake;
+                // 接線の近傍ほど隣の円と重なって明るくなる。端では同じ
+                // 円周を内側へ回り込ませ、独立した閉じた輪を作らない。
+                float2 radial=delta/max(d,.01);
+                float slope=abs(dot(radial,v)+dr)*rsqrt(l2);
+                // 曲がり角の外側では前後の接点の間も同じ円弧が波頭になる。
+                // 隣の区間に入って距離が再び増す場合は円弧全体を残す。
+                if(t>=1 && i<(uint)segments) {
+                    float4 following=knots[i+1];
+                    float2 next=following.xy-e.xy;
+                    float next2=dot(next,next);
+                    if(following.z>=0 && next2>1e-5) {
+                        float turn=(dot(radial,next)+following.w-e.w)*rsqrt(next2);
+                        slope=min(slope,max(0,turn));
+                    }
+                }
+                if(i==1 && t==0) slope=0;
+                float tangent=exp2(-27*slope*slope);
+                // 外側のにじみを描画範囲の手前で消し切る。
+                float rim=(exp2(-x*x)+.21*exp2(-.13*x*x))*(1-smoothstep(.43,.74,(d-r)/margin));
+                float inside=exp2(-1.3*(x+3.1)*(x+3.1))*smoothstep(3,13,r/scale);
+                crest=max(crest,fade*tangent*(rim+.25*inside));
+                float arc=exp2(-lerp(1.55,2.4,opening)*slope*slope)*rim;
+                arcs=max(arcs,fade*arc);
+                // 波頭からの距離の差が位相差になる。同じ波を近似する隣接区間を
+                // 除き、別の通過時刻の波が重なるときだけ明暗の縞を作る。
+                float flank=1-smoothstep(.35,.90,(d-r)/margin);
+                float amplitude=exp2(-.025*x*x)*flank*tangent
+                    *sqrt(fade)*smoothstep(1.5,7.,r/scale);
+                float overlap=amplitude*earlier.x*smoothstep(.07,.21,q.z-earlier.y);
+                if(overlap>interference.x)
+                    interference=float3(overlap,x-earlier.z,x+earlier.z);
+                if(amplitude>earlier.x) earlier=float3(amplitude,q.z,x);
+                if(energy>0) {
+                    float phase=curtain.z-4.8*q.z*curtain.y;
+                    float spray=sin(51*phase+1.6*sin(13*phase));
+                    float lace=exp2(-1.2*pow(abs(x+2.-1.2*spray),2));
+                    foam=max(foam,fade*energy*lace*(.40+.25*spray)*tangent);
+                }
+#else
                 float2 v=e.xy-a.xy;
-                float l2=max(dot(v,v),1e-6);
-                float t=saturate(dot(p-a.xy,v)/l2);
+                float t=saturate(dot(p-a.xy,v)/max(dot(v,v),1e-6));
                 float4 q=lerp(a,e,t);
                 float2 delta=p-q.xy;
                 float d2=dot(delta,delta);
-#if RIBBON_KIND == 5
-                float dt=(e.z-a.z)*curtain.y;
-                float speed=sqrt(l2)/max(.00001,dt*scale);
-                // 低速では一定時間ごとに小さな波紋が生まれ、発生地点から広がる。
-                float left=frac((curtain.z/4.8-a.z*curtain.y)/period)*period;
-                if(left<dt) {
-                    float4 source=lerp(a,e,left/dt);
-                    float2 d=p-source.xy;
-                    float len=length(d);
-                    float2 radial=d/max(len,.001);
-                    // 弧を横切る細いさざ波は、速く進むほど後方だけに残る。
-                    float rear=smoothstep(.07,.85,dot(radial,v*rsqrt(l2)));
-                    float echo=lerp(1,.35*rear,smoothstep(140,550,speed));
-                    wave+=ripple(len-(source.w-margin),radial,source.z,smoothstep(4,78,speed)*echo);
-                }
-                // 高速では引き波を連続的に描く。交差前後は別々の波として足す。
-                // 通過点での垂線から波の伝播分だけさかのぼり、円の包絡線を求める。
-                float along=dot(p-a.xy,v)/l2;
-                float radiusChange=e.w-a.w;
-                float perpendicular=length(p-a.xy-v*along);
-                t=saturate(along+radiusChange*perpendicular*rsqrt(max(.0001,l2*(l2-radiusChange*radiusChange))));
-                q=lerp(a,e,t);
-                delta=p-q.xy;
-                float len=length(delta);
-                float dist=len-(q.w-margin);
-                if(i>last+1 || (prev>best+.005 && dist<prev-.005)) {
-                    if(force>0) wave+=ripple(best,normal,age,force);
-                    best=1e9;
-                    force=0;
-                }
-                last=i;
-                prev=dist;
-                if(dist<best) {
-                    best=dist;
-                    normal=delta/max(.001,len);
-                    age=q.z;
-                    force=smoothstep(145,540,speed);
-                }
-#elif RIBBON_KIND == 6
-                float radius=e.w*.62;
-                if(i==1) metal=joinMetal(metal,p-a.xy,a.w*.62);
-                metal=joinMetal(metal,p-e.xy,radius);
-                // 速く引くと細い首が先に切れ、丸い滴は残る。
-                float pull=length(v)/max(1.,a.w+e.w);
-                float neck=(1-smoothstep(.23,.88,pull)*smoothstep(.045,.29,q.z));
-                float bridge=q.w*.66*neck;
-                if(bridge>.2 && d2<q.w*q.w) metal=joinMetal(metal,delta,bridge);
-#else
                 float dist=sqrt(d2);
                 float radius=max(.01,q.w);
-                float power=saturate(radius/(scale*3.1))*(1-smoothstep(.49,1,q.z));
-                float core=1-smoothstep(.034*radius,.069*radius+.93,dist);
-                float glow=exp2(-4.6*d2/(radius*radius))*(1-smoothstep(.66,1,dist/radius));
-                float corona=exp2(-55*d2/(radius*radius));
-                float alpha=saturate(.55*glow+.64*corona+.97*core)*power;
+                float power=abs(e.z)*saturate(radius/(scale*3.1));
+                float core=1-smoothstep(.026*radius,.062*radius+.90,dist);
+                float glow=exp2(-4.4*d2/(radius*radius))*(1-smoothstep(.65,1,dist/radius));
+                float corona=exp2(-39*d2/(radius*radius));
+                float alpha=saturate((.42*glow+.55*corona+1.13*core)*power);
                 float3 color=lerp(blue,ice,corona);
-                color=lerp(color,lerp(hot,1,.67),core);
+                color=lerp(color,lerp(hot,1,.81),core);
                 light=max(light,float4(color*alpha,alpha));
 #endif
                 a=e;
@@ -139,16 +174,21 @@ float4 materialPS(float2 p, uint group, uint mask) {
         }
     }
 #if RIBBON_KIND == 5
-    if(force>0) wave+=ripple(best,normal,age,force);
-    float gleam=dot(wave.xy,float2(-.51,-.86));
-    float strength=.65*abs(wave.z)+.35*length(wave.xy);
-    float alpha=saturate(strength*(.88+.22*charge)+.22*abs(gleam))*opacity;
-    float3 color=lerp(blue,ice,smoothstep(-.42,.78,wave.z));
-    color=lerp(color,hot,saturate(.75*gleam+.31*strength));
-    return float4(color*alpha,alpha);
+    // 位相差に沿う筋に、山同士が出会う位置の短い輝きを重ねる。
+    float contrast=interference.x*dot(cos(.76*interference.yz),float2(.75,.25));
+    float lift=max(0,contrast), hollow=max(0,-contrast);
+    float alpha=saturate((.38*crest+.62*arcs)*(1-.84*hollow)+.12*interference.x+.95*lift+foam);
+    float3 color=lerp(blue,ice,smoothstep(.05,.85,crest+.61*arcs));
+    color=lerp(color,hot,saturate(.50*crest+foam));
+    color=lerp(color,blue,.70*hollow);
+    color=lerp(color,lerp(ice,1,smoothstep(.04,.65,lift)),saturate(3.2*lift));
+    light=float4(color*alpha,alpha);
+    float glow=.62*rings;
+    light=max(light,float4(lerp(ice,hot,saturate(rings*.55))*glow,glow));
 #elif RIBBON_KIND == 6
-    return mirror(metal);
+    light=mirror(metal);
 #else
-    return light*opacity;
+    light*=.16+.84*drive;
 #endif
+    return light*(opacity*clear);
 }

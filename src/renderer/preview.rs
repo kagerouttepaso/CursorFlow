@@ -33,6 +33,7 @@ pub(super) fn previews(gpu: &Pipeline, cfg: &Preset) -> Result<Vec<Vec<u8>>> {
             };
             let path = |u: f32| Point(232. - 248. * u, y + amplitude * (u * 7.2 - 0.48).sin());
             let motion = MotionFrame {
+                discharge: crate::effects::arc::Field::default(),
                 time: 0.,
                 center: path(0.),
                 scale,

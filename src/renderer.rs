@@ -276,11 +276,12 @@ fn union(a: RECT, b: RECT) -> RECT {
 struct Constants {
     frame: [[f32; 4]; 5],
     hot: [f32; 3],
-    padding: f32,
+    particle_scale: f32,
     quad: [f32; 4],
     knots: [Knot; MAX_SEGMENTS + 1],
     bounds: [[f32; 4]; MAX_SEGMENTS / GROUP_SIZE],
     curtain: [f32; 4],
+    pointer: [f32; 4],
 }
 
 impl Constants {
@@ -288,11 +289,12 @@ impl Constants {
         let mut c = Self {
             frame: [[0.; 4]; 5],
             hot: [0.82, 1., 1.],
-            padding: 0.,
+            particle_scale: 1.,
             quad: [0.; 4],
             knots: [Knot::default(); MAX_SEGMENTS + 1],
             bounds: [[0.; 4]; MAX_SEGMENTS / GROUP_SIZE],
             curtain: [0.; 4],
+            pointer: [0.; 4],
         };
         c.knots[..knots.len()].copy_from_slice(knots);
         c.frame[4][3] = knots.len().saturating_sub(1) as f32;
@@ -315,6 +317,7 @@ impl Constants {
         let mut c = Self::new(knots);
         let style = frame.style;
         c.hot = style.hot;
+        c.particle_scale = particles::shake_scale(frame);
         c.frame[1] = [0., 0., frame.scale, frame.energy];
         c.frame[2] = [
             frame.dim,
@@ -325,6 +328,12 @@ impl Constants {
         c.frame[3] = [style.core[0], style.core[1], style.core[2], frame.opacity];
         c.frame[4][..3].copy_from_slice(&style.edge);
         c.curtain = [frame.curtain_height, frame.duration, frame.phase, 0.];
+        c.pointer = [
+            frame.center.0,
+            frame.center.1,
+            frame.speeds[0],
+            frame.speeds[1],
+        ];
         c
     }
     fn extent(&self) -> Option<RECT> {
@@ -728,7 +737,7 @@ impl Renderer {
     ) -> Result<()> {
         let mut constants = Constants::scene(frame, knots);
         let bounds = constants.extent();
-        let spray = particles::bounds(sparks);
+        let spray = particles::scaled_bounds(sparks, constants.particle_scale);
         for s in &mut self.screens {
             // 待機中に軌跡が消えた場合、消費済みの通知は次回の Present まで保持する。
             s.ready |= signaled == Some(s.wait);

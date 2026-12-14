@@ -26,6 +26,206 @@ fn preset_cards_are_distinct() -> Result<()> {
     Ok(())
 }
 #[test]
+fn precision_moves_and_stops_keep_the_target_clear_at_maximum_width() -> Result<()> {
+    use crate::config::Kind;
+    let gpu = Pipeline::new()?;
+    for kind in [Kind::Wake, Kind::Mercury, Kind::Arc] {
+        let mut cfg = Preset::default();
+        cfg.select(kind);
+        cfg.trail.lifetime = 0.5;
+        cfg.trail.half_width = 18.;
+        cfg.trail.smoothing = 1.;
+        for (speed, rest) in [(160., 0.), (2100., 0.075)] {
+            let mut motion = Motion::default();
+            for i in 0..=500 {
+                let t = i as f64 / 1000.;
+                motion.push(
+                    Point((140. + (t as f32 - 0.5) * speed).round(), 70.),
+                    t,
+                    1.,
+                    &cfg,
+                );
+            }
+            let mut knots = vec![];
+            let frame = cfg.compose(&motion.frame(0.5 + rest, &cfg), &mut knots);
+            let mut c = Constants::scene(&frame, &knots);
+            c.frame[0] = [0., 0., 1. / 220., 1. / 140.];
+            if !knots.is_empty() {
+                c.quad = [0., 0., 220., 140.];
+            }
+            let data = pixels(&gpu, &c, 220, 140)?;
+            let mut covered = 0u32;
+            for (i, p) in data.as_chunks::<4>().0.iter().enumerate() {
+                let x = i % 220;
+                let y = i / 220;
+                if x.abs_diff(140).pow(2) + y.abs_diff(70).pow(2) <= 12 * 12 {
+                    assert_eq!(p[3], 0, "{kind:?}: {speed} ({x},{y})");
+                }
+                covered += p[3] as u32;
+            }
+            if rest == 0. {
+                // 操作点の外では銀の反射や波頭の明るさを保ち、覆う面積を抑える。
+                assert!(covered < 255 * 240, "{kind:?} low speed coverage {covered}");
+                if kind == Kind::Wake {
+                    // 輪郭の通る位置は波の年齢で変わる。上下とも軌道から
+                    // 20 px以上離れたところまで、はっきりした円弧が届く。
+                    for ys in [25..50, 90..115] {
+                        assert!(
+                            ys.into_iter()
+                                .any(|y| (72..132).any(|x| data[(y * 220 + x) * 4 + 3] > 65))
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_speed_does_not_flash_the_whole_wake_or_liquid() -> Result<()> {
+    use crate::config::Kind;
+    let gpu = Pipeline::new()?;
+    for kind in [Kind::Wake, Kind::Mercury] {
+        let mut cfg = Preset::default();
+        cfg.select(kind);
+        cfg.trail.lifetime = 0.5;
+        cfg.trail.smoothing = 0.7;
+        let mut m = Motion::default();
+        let mut knots = vec![];
+        let mut coverage = vec![];
+        // 円を描きながら手元で小さく加減速。合成前のαの総和が
+        // 入力ごとに上下すれば、尾全体が点滅して見える。
+        for i in 0..=1200 {
+            let x = i as f32 / 1310.;
+            let a = x * std::f32::consts::TAU + 0.1 * (x * 50.).sin();
+            let p = Point(
+                (200. + 120. * a.cos()).round(),
+                (150. + 77. * a.sin()).round(),
+            );
+            let t = i as f64 / 1000.;
+            m.push(p, t, 1., &cfg);
+            if i < 450 || i % 16 != 0 {
+                continue;
+            }
+            let frame = cfg.compose(&m.frame(t, &cfg), &mut knots);
+            let mut c = Constants::scene(&frame, &knots);
+            c.frame[0] = [0., 0., 1. / 400., 1. / 300.];
+            c.quad = [0., 0., 400., 300.];
+            coverage.push(
+                pixels(&gpu, &c, 400, 300)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| u64::from(p[3]))
+                    .sum::<u64>(),
+            );
+        }
+        let changes = coverage
+            .windows(2)
+            .map(|p| p[0].abs_diff(p[1]))
+            .sum::<u64>();
+        assert!(
+            changes * 8 < coverage.iter().sum::<u64>(),
+            "{kind:?}: {coverage:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn wake_interferes_only_where_separate_passes_meet() -> Result<()> {
+    use crate::config::Kind;
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    cfg.select(Kind::Wake);
+    let mut frame = cfg.compose(&Motion::default().frame(0., &cfg), &mut vec![]);
+    frame.opacity = 1.;
+    frame.speeds = [1600., 1600.];
+    // 水平の波頭と、時間を置いて戻ってきた垂直の波頭を画素の中央で交差させる。
+    let wave = |x, y, u| Knot {
+        pos: Point(x, y),
+        u,
+        radius: 25.,
+    };
+    let mut path = [
+        Knot {
+            radius: 9.,
+            ..wave(-64.5, 112.5, 0.)
+        },
+        wave(16.5, 112.5, 0.08),
+        wave(224.5, 112.5, 0.2),
+        wave(224.5, 224.5, 0.26),
+        wave(112.5, 224.5, 0.38),
+        wave(112.5, 16.5, 0.58),
+    ];
+    let render = |knots: &[Knot]| {
+        let mut c = Constants::scene(&frame, knots);
+        c.frame[0] = [0., 0., 1. / 256., 1. / 256.];
+        c.quad = [0., 0., 256., 256.];
+        pixels(&gpu, &c, 256, 256)
+    };
+    let single = render(&path[..3])?;
+    let crossed = render(&path)?;
+    let peak = (96 * 256 + 96) * 4;
+    let trough = peak + 3 * 4;
+    // 山同士は白く、山と谷は透ける。交差していない場所には影響しない。
+    assert!(crossed[peak + 2].saturating_sub(single[peak + 2]) > 35);
+    assert!(single[trough + 3].saturating_sub(crossed[trough + 3]) > 35);
+    let away = (96 * 256 + 56) * 4;
+    assert_eq!(crossed[away..away + 4], single[away..away + 4]);
+    for k in &mut path {
+        k.u *= 0.1;
+    }
+    let adjacent = render(&path)?;
+    assert_eq!(adjacent[peak..peak + 4], single[peak..peak + 4]);
+    Ok(())
+}
+
+#[test]
+fn wake_follows_the_common_tangents_and_the_outer_arc_at_a_turn() -> Result<()> {
+    use crate::config::Kind;
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    cfg.select(Kind::Wake);
+    let mut frame = cfg.compose(&Motion::default().frame(0., &cfg), &mut vec![]);
+    frame.opacity = 1.;
+    frame.speeds = [1800., 1800.];
+    // 水平移動から直角に折り返す。半径28の円の左上は二つの接点を結ぶ円弧。
+    let wave = |x, y, u, r: f32| Knot {
+        pos: Point(x, y),
+        u,
+        radius: 9. + r,
+    };
+    let knots = [
+        wave(240., 95., 0., 0.),
+        wave(140., 95., 0.25, 28.),
+        wave(140., 195., 0.5, 56.),
+    ];
+    let mut c = Constants::scene(&frame, &knots);
+    c.frame[0] = [0., 0., 1. / 256., 1. / 256.];
+    c.quad = [0., 0., 256., 256.];
+    let data = pixels(&gpu, &c, 256, 256)?;
+    let alpha = |x: f32, y: f32| data[(y as usize * 256 + x as usize) * 4 + 3];
+    for deg in 76..=162 {
+        let (s, c) = (deg as f32).to_radians().sin_cos();
+        assert!(alpha(140. + 28. * c, 95. - 28. * s) > 160, "gap at {deg}");
+        assert!(
+            alpha(140. + 35. * c, 95. - 35. * s) < 8,
+            "overshoot at {deg}"
+        );
+    }
+    // 直線部の傾きは半径の増分 / 接点間の距離。
+    for x in 165..230 {
+        let x = x as f32 + 0.5;
+        let offset = (240. - x) * 28. / 96.;
+        assert!(alpha(x, 95. - offset) > 150);
+        assert!(alpha(x, 95. - offset - 7.) < 8);
+    }
+    Ok(())
+}
+
+#[test]
 fn wake_opens_away_from_the_pointer_and_mercury_separates_at_speed() -> Result<()> {
     use crate::config::Kind;
     let gpu = Pipeline::new()?;
@@ -60,7 +260,8 @@ fn wake_opens_away_from_the_pointer_and_mercury_separates_at_speed() -> Result<(
     let fast = render(Kind::Mercury, 3.)?;
     let slow = render(Kind::Mercury, 0.52)?;
     let occupied = |pixels: &[u8], x: usize| (0..176).any(|y| pixels[(y * 480 + x) * 4 + 3] > 50);
-    assert!((375..430).all(|x| occupied(&slow, x)));
+    assert!((375..405).all(|x| occupied(&slow, x)));
+    assert!((418..430).all(|x| !occupied(&slow, x)));
     assert!((80..265).any(|x| !occupied(&fast, x)));
     assert!((80..265).any(|x| occupied(&fast, x)));
     // 液滴から離れた場所に描画用の矩形が出ないこと。

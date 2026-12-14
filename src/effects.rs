@@ -1,3 +1,4 @@
+pub(crate) mod arc;
 pub mod comet;
 pub mod marks;
 mod materials;
@@ -131,6 +132,7 @@ pub struct EffectFrame {
     pub curtain_height: f32,
     pub duration: f32,
     pub phase: f32,
+    pub speeds: [f32; 2],
 }
 
 impl Preset {
@@ -174,12 +176,13 @@ impl Preset {
             * (1. + (self.style.breadth - 1.) * detail);
         let visible = if self.trail.enabled { 1. } else { energy };
         let opacity = stroke(motion, width, out) * visible;
+        let mut speeds = [0.; 2];
         if !out.is_empty() {
             match self.kind {
                 Kind::Silk => silk::weave(out, motion, width, self.trail.lifetime),
                 Kind::Ink => ink_pressure(out, motion.scale, self.trail.lifetime),
                 Kind::Wake | Kind::Mercury | Kind::Arc => {
-                    materials::shape(self, motion, width, out)
+                    speeds = materials::shape(self, motion, width, out);
                 }
                 _ => {}
             }
@@ -202,6 +205,7 @@ impl Preset {
             },
             duration: 0.84 * self.trail.lifetime,
             phase: (motion.time * 4.8 % std::f64::consts::TAU) as f32,
+            speeds,
         }
     }
 }
