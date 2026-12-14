@@ -396,6 +396,10 @@ pub struct Motion {
 }
 
 impl Motion {
+    pub fn position(&self) -> Option<Point> {
+        self.raw.map(|s| s.p)
+    }
+
     pub fn push(&mut self, p: Point, t: f64, scale: f32, cfg: &Preset) {
         let scale = scale.max(0.5);
         let head = Sample { p, t };

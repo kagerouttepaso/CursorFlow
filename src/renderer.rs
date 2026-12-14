@@ -23,7 +23,7 @@ use windows::{
         System::Threading::WaitForSingleObject,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
-    core::{BOOL, Error, Interface, Result, w},
+    core::{Error, Interface, Result, w},
 };
 
 const CLASS: windows::core::PCWSTR = w!("CursorFlow.Ribbon");
@@ -94,6 +94,7 @@ struct Screen {
     previous: Option<RECT>,
     initialized: bool,
     pending: bool,
+    paused: bool,
     ready: bool,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
@@ -197,6 +198,7 @@ impl Screen {
                 previous: None,
                 initialized: false,
                 pending: false,
+                paused: false,
                 ready: false,
                 _target: target,
                 _visual: visual,
@@ -616,27 +618,12 @@ impl Renderer {
     }
 
     // 既存画面のスワップチェーンを保持したまま、不足分だけを追加する。
-    pub fn refresh(&mut self, instance: HINSTANCE, owner: HWND) -> Result<()> {
-        unsafe extern "system" fn collect(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
-            unsafe {
-                (*(data.0 as *mut Vec<RECT>)).push(*r);
-            }
-            true.into()
-        }
-        let mut areas = Vec::<RECT>::new();
-        unsafe {
-            EnumDisplayMonitors(
-                None,
-                None,
-                Some(collect),
-                LPARAM(ptr::from_mut(&mut areas) as isize),
-            )
-            .ok()?;
-        }
-        self.refresh_areas(instance, owner, &areas)
-    }
-
-    fn refresh_areas(&mut self, instance: HINSTANCE, owner: HWND, areas: &[RECT]) -> Result<()> {
+    pub fn refresh_areas(
+        &mut self,
+        instance: HINSTANCE,
+        owner: HWND,
+        areas: &[RECT],
+    ) -> Result<()> {
         unsafe {
             if areas.is_empty() || areas.len() > 63 {
                 return Err(E_FAIL.into());
@@ -681,7 +668,7 @@ impl Renderer {
         }
     }
 
-    pub fn scale(&self, p: Point) -> f32 {
+    pub fn active_scale(&self, p: Point) -> Option<f32> {
         self.screens
             .iter()
             .find(|s| {
@@ -691,7 +678,8 @@ impl Renderer {
                     && p.1 >= b.top as f32
                     && p.1 < b.bottom as f32
             })
-            .map_or(1., |s| s.scale)
+            .filter(|s| !s.paused)
+            .map(|s| s.scale)
     }
 
     pub fn waits(&self) -> impl Iterator<Item = HANDLE> + '_ {
@@ -714,17 +702,21 @@ impl Renderer {
         Ok(())
     }
 
-    // 全画面化で描画待ちの通知が止まっても、前のフレームを残さずその場で隠す。
-    pub fn suspend(&mut self, signaled: Option<HANDLE>) {
+    // 非表示になった画面だけを待機対象から外す。待機で消費済みの
+    // シグナルは、その画面の次の Present まで保持する。
+    pub fn set_paused(&mut self, paused: &[RECT], signaled: Option<HANDLE>) {
         for s in &mut self.screens {
-            if s.previous.take().is_some() {
-                unsafe {
-                    let _ = ShowWindow(s.window.0, SW_HIDE);
+            s.ready |= signaled == Some(s.wait);
+            s.paused = paused.contains(&s.bounds);
+            if s.paused {
+                if s.previous.take().is_some() {
+                    unsafe {
+                        let _ = ShowWindow(s.window.0, SW_HIDE);
+                    }
                 }
                 s.initialized = false;
+                s.pending = false;
             }
-            s.pending = false;
-            s.ready |= signaled == Some(s.wait);
         }
     }
 
@@ -741,6 +733,9 @@ impl Renderer {
         for s in &mut self.screens {
             // 待機中に軌跡が消えた場合、消費済みの通知は次回の Present まで保持する。
             s.ready |= signaled == Some(s.wait);
+            if s.paused {
+                continue;
+            }
             let trail = bounds.and_then(|r| s.clip(r));
             let stars = spray.and_then(|r| s.clip(r));
             let full = s.full();

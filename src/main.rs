@@ -384,6 +384,80 @@ impl Input {
     }
 }
 
+// OS の履歴に含まれる点も一つずつ判定し、全画面を挟んだ軌跡を結ばない。
+// 戻り値は、表示中の軌跡やシェイクをただちに消す必要があるかどうか。
+fn record_point(
+    motion: &mut Motion,
+    marks: &mut effects::marks::Marks,
+    cfg: &Preset,
+    p: Point,
+    t: f64,
+    scale: Option<f32>,
+) -> bool {
+    if let Some(scale) = scale {
+        motion.push(p, t, scale, cfg);
+        if matches!(cfg.kind, Kind::Comet | Kind::Ink) {
+            marks.push(p, t, scale, motion.energy(t, cfg), cfg);
+        }
+        false
+    } else if motion.position().is_some() {
+        *motion = Motion::default();
+        *marks = effects::marks::Marks::default();
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn crossing_a_paused_screen_starts_a_new_stroke_without_a_shake() {
+    let mut cfg = Preset::default();
+    cfg.select(Kind::Comet);
+    let mut motion = Motion::default();
+    let mut marks = effects::marks::Marks::default();
+    for i in 0..=90 {
+        record_point(
+            &mut motion,
+            &mut marks,
+            &cfg,
+            Point(i as f32 * 3., 30.),
+            i as f64 / 1000.,
+            Some(1.),
+        );
+    }
+    assert!(!marks.sample(cfg.kind, 0.09).is_empty());
+    assert!(record_point(
+        &mut motion,
+        &mut marks,
+        &cfg,
+        Point(280., 30.),
+        0.091,
+        None
+    ));
+    for i in 0..20 {
+        assert!(!record_point(
+            &mut motion,
+            &mut marks,
+            &cfg,
+            Point(if i % 2 == 0 { 300. } else { 3500. }, 30.),
+            0.092 + i as f64 / 1000.,
+            None
+        ));
+    }
+    assert!(marks.sample(cfg.kind, 0.113).is_empty());
+    record_point(
+        &mut motion,
+        &mut marks,
+        &cfg,
+        Point(3600., 30.),
+        0.114,
+        Some(1.),
+    );
+    let state = motion.frame(0.115, &cfg);
+    assert!(!state.locating);
+    assert!(state.controls.unwrap().iter().all(|&p| p == state.center));
+}
+
 struct Owner(HWND);
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -505,14 +579,22 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         if e.tray {
             tray.update(cfg.trail.enabled, true);
         }
-        if e.rebuild || (e.check && renderer.as_ref().is_some_and(|r| !r.valid())) {
+        let rebuild = e.rebuild || (e.check && renderer.as_ref().is_some_and(|r| !r.valid()));
+        let was_paused = fullscreen.all_paused();
+        let screens_changed = fullscreen.update(rebuild)?;
+        let listening_changed = was_paused != fullscreen.all_paused();
+        if listening_changed {
+            listen(hwnd, !fullscreen.all_paused())?;
+        }
+        if rebuild {
             if renderer.as_ref().is_none_or(|r| !r.valid()) {
                 renderer = Renderer::new().ok();
                 signaled = None;
             }
-            let ready = renderer
-                .as_mut()
-                .is_some_and(|gpu| gpu.refresh(instance, hwnd).is_ok());
+            let ready = renderer.as_mut().is_some_and(|gpu| {
+                gpu.refresh_areas(instance, hwnd, fullscreen.monitors())
+                    .is_ok()
+            });
             unsafe {
                 if ready {
                     let _ = KillTimer(Some(hwnd), RETRY_GPU);
@@ -526,18 +608,18 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
             cfg.trail.enabled = !cfg.trail.enabled;
             tray.update(cfg.trail.enabled, false);
         }
-        let switched = fullscreen.update(e.rebuild)?;
-        if switched {
-            listen(hwnd, !fullscreen.paused())?;
-            if fullscreen.paused()
-                && let Some(gpu) = renderer.as_mut()
-            {
-                gpu.suspend(signaled.take());
-            }
+        let mut interrupted = false;
+        if screens_changed && let Some(gpu) = renderer.as_mut() {
+            gpu.set_paused(fullscreen.paused(), signaled.take());
+            interrupted = motion
+                .position()
+                .is_some_and(|p| gpu.active_scale(p).is_none());
         }
-        if e.menu || e.toggle || switched {
+        if e.menu || e.toggle || listening_changed || interrupted {
             motion = Motion::default();
             marks = effects::marks::Marks::default();
+        }
+        if e.menu || e.toggle || screens_changed {
             input = Input::default();
         }
         let old_color = cfg.color();
@@ -569,21 +651,28 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
             panel.show(instance, &mut cfg)?;
         }
         let now = clock.elapsed().as_secs_f64();
-        if !fullscreen.paused()
+        if !fullscreen.all_paused()
             && let Some(gpu) = renderer.as_mut()
         {
             let before = motion.locating(now, &cfg);
-            if e.input && !open_menu && !switched {
+            if e.input && !open_menu && !listening_changed {
                 input.read(now, |p, t| {
-                    let scale = gpu.scale(p);
-                    motion.push(p, t, scale, &cfg);
-                    if matches!(cfg.kind, Kind::Comet | Kind::Ink) {
-                        marks.push(p, t, scale, motion.energy(t, &cfg), &cfg);
-                    }
+                    interrupted |=
+                        record_point(&mut motion, &mut marks, &cfg, p, t, gpu.active_scale(p));
                 });
             }
-            let started = e.input && (waits.is_empty() || (!before && motion.locating(now, &cfg)));
-            if signaled.is_some() || started || changed || theme_changed || e.menu || e.toggle {
+            let started = e.input
+                && motion.position().is_some()
+                && (waits.is_empty() || (!before && motion.locating(now, &cfg)));
+            if signaled.is_some()
+                || started
+                || changed
+                || theme_changed
+                || e.menu
+                || e.toggle
+                || interrupted
+                || screens_changed
+            {
                 let state = motion.frame(now, &cfg);
                 let frame = cfg.compose(&state, &mut knots);
                 let sparks = marks.sample(cfg.kind, state.time);

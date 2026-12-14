@@ -640,5 +640,41 @@ fn failed_secondary_surface_keeps_primary_and_can_recover() -> Result<()> {
     assert_eq!(renderer.screens.len(), 2);
     assert_eq!(renderer.screens[0].window.0, window);
     check_overlay(renderer.screens[1].window.0);
+
+    // 全面暗転と軌跡が両画面にかかる状態で、片方ずつ全画面に切り替える。
+    let cfg = Preset::default();
+    let mut frame = cfg.compose(&Motion::default().frame(0., &cfg), &mut vec![]);
+    frame.locating = true;
+    frame.dim = 0.001;
+    let knots = [
+        Knot {
+            pos: Point(180., 64.),
+            u: 0.,
+            radius: 8.,
+        },
+        Knot {
+            pos: Point(300., 64.),
+            u: 1.,
+            radius: 8.,
+        },
+    ];
+    let waits = [renderer.screens[0].wait, renderer.screens[1].wait];
+    renderer.set_paused(&[secondary], None);
+    assert!(renderer.active_scale(Point(239., 64.)).is_some());
+    assert_eq!(renderer.active_scale(Point(240., 64.)), None);
+    renderer.render(&frame, &knots, &[], None)?;
+    assert!(renderer.waits().eq([waits[0]]));
+    assert!(renderer.screens[1].previous.is_none());
+    assert!(!unsafe { IsWindowVisible(renderer.screens[1].window.0) }.as_bool());
+    renderer.set_paused(&[primary], None);
+    assert!(!unsafe { IsWindowVisible(window) }.as_bool());
+    assert!(!renderer.screens[0].initialized);
+    assert!(renderer.screens[0].previous.is_none());
+    renderer.render(&frame, &knots, &[], None)?;
+    assert!(renderer.waits().eq([waits[1]]));
+    assert!(renderer.screens[1].previous.is_some());
+    renderer.set_paused(&[primary, secondary], None);
+    assert!(renderer.waits().next().is_none());
+    assert!(renderer.screens.iter().all(|s| s.previous.is_none()));
     Ok(())
 }
