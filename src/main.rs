@@ -1,6 +1,27 @@
 #![windows_subsystem = "windows"]
 
+// 計測用ビルド（feature "bench"）にだけ残す文。製品ビルドでは何も生成しない。
+macro_rules! bench {
+    ($($body:tt)*) => {
+        #[cfg(feature = "bench")]
+        {
+            $($body)*
+        }
+    };
+}
+
 mod accent;
+#[cfg(feature = "bench")]
+mod bench;
+#[cfg(not(feature = "bench"))]
+mod bench {
+    pub fn active() -> bool {
+        false
+    }
+    pub fn hooks() -> bool {
+        true
+    }
+}
 mod config;
 mod effects;
 mod fullscreen;
@@ -108,6 +129,8 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             TRAY if lp.0 == WM_RBUTTONUP as isize => events.menu = true,
             WM_CLOSE => events.quit = true,
+            #[cfg(feature = "bench")]
+            bench::WAKE => events.input = true,
             m if m != 0 && m == EXPLORER.get() => events.tray = true,
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -139,6 +162,9 @@ impl Tray {
     }
 
     fn update(&mut self, enabled: bool, add: bool) {
+        if bench::active() {
+            return;
+        }
         let tip = if enabled {
             "CursorFlow"
         } else {
@@ -482,7 +508,11 @@ fn owner(instance: HINSTANCE) -> Result<Owner> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             CLASS,
-            w!("CursorFlow"),
+            if bench::active() {
+                w!("CursorFlow.Bench")
+            } else {
+                w!("CursorFlow")
+            },
             WS_POPUP,
             0,
             0,
@@ -498,6 +528,9 @@ fn owner(instance: HINSTANCE) -> Result<Owner> {
 }
 
 fn listen(hwnd: HWND, enabled: bool) -> Result<()> {
+    if bench::active() {
+        return Ok(());
+    }
     unsafe {
         RegisterRawInputDevices(
             &[RAWINPUTDEVICE {
@@ -517,11 +550,16 @@ fn listen(hwnd: HWND, enabled: bool) -> Result<()> {
 
 fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
     let clock = Instant::now();
-    let path = Preset::path();
+    let path = if bench::active() {
+        None
+    } else {
+        Preset::path()
+    };
     let mut cfg = path
         .as_deref()
         .and_then(|p| Preset::load(p).ok())
         .unwrap_or_default();
+    bench!(bench::configure(&mut cfg));
     let mut panel = settings::Panel::default();
     // 標準色・固定色だけで使う場合、設定を開くまで WinRT の読み込みは不要。
     let mut accent = None;
@@ -540,6 +578,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
     let mut input = Input::default();
     let mut waits = Vec::new();
     let mut idle_since = None;
+    let mut quiet_since = None;
     let mut open_menu = false;
     let mut signaled = None;
     let mut fullscreen = fullscreen::Watch::new()?;
@@ -553,6 +592,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         ..Default::default()
     });
     loop {
+        bench!(bench::phase(bench::PUMP));
         let mut msg = MSG::default();
         // 高ポーリングレートのマウスでも、待機解除された画面を先送りしない。
         for _ in 0..128 {
@@ -572,6 +612,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 }
             }
         }
+        bench!(bench::phase(bench::WATCH));
         let e = EVENTS.take();
         if e.quit {
             panel.apply(&mut cfg, path.as_deref())?;
@@ -582,7 +623,12 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         }
         let rebuild = e.rebuild || (e.check && renderer.as_ref().is_some_and(|r| !r.valid()));
         let was_paused = fullscreen.all_paused();
-        let screens_changed = fullscreen.update(rebuild)?;
+        // 止まっていたマウスが動いたら、監視を止めていた間の全画面の変化を先に反映する。
+        let screens_changed = if e.input && fullscreen.asleep() {
+            fullscreen.wake()? || rebuild
+        } else {
+            fullscreen.update(rebuild)?
+        };
         let listening_changed = was_paused != fullscreen.all_paused();
         if listening_changed {
             listen(hwnd, !fullscreen.all_paused())?;
@@ -604,6 +650,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 }
             }
         }
+        bench!(bench::phase(bench::PANEL));
         open_menu |= e.menu;
         if e.toggle {
             panel.toggle_trail_from_tray();
@@ -656,16 +703,22 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         if e.settings {
             panel.show(instance, &mut cfg)?;
         }
+        bench!(bench::phase(bench::INPUT));
         let now = clock.elapsed().as_secs_f64();
         if !fullscreen.all_paused()
             && let Some(gpu) = renderer.as_mut()
         {
             let before = motion.locating(now, &cfg);
             if e.input && !open_menu && !listening_changed {
-                input.read(now, |p, t| {
+                let mut emit = |p, t| {
                     interrupted |=
                         record_point(&mut motion, &mut marks, &cfg, p, t, gpu.active_scale(p));
-                });
+                };
+                if bench::active() {
+                    bench!(bench::read(now, &mut emit));
+                } else {
+                    input.read(now, &mut emit);
+                }
             }
             let started = e.input
                 && motion.position().is_some()
@@ -679,9 +732,13 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 || interrupted
                 || screens_changed
             {
+                bench!(bench::phase(bench::FRAME));
                 let state = motion.frame(now, &cfg);
+                bench!(bench::phase(bench::COMPOSE));
                 let frame = cfg.compose(&state, &mut knots);
+                bench!(bench::phase(bench::MARKS));
                 let sparks = marks.sample(cfg.kind, state.time);
+                bench!(bench::phase(bench::SCENE));
                 if gpu.render(&frame, &knots, sparks, signaled.take()).is_err() {
                     // 画面切り替え中にデバイスを作れない期間もトレイ操作は維持する。
                     renderer = None;
@@ -691,6 +748,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 }
             }
         }
+        bench!(bench::phase(bench::TAIL));
         if panel.tick() || changed || e.settings {
             panel.meter(motion.meter(now, &cfg), &cfg);
         }
@@ -717,6 +775,27 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
             }
             continue;
         }
+        // 描くものがなくなって1秒たったら、次にマウスが動くまで全画面の監視を止める。
+        // 全モニターが全画面の間は、解除を知るために監視を続ける。
+        let resting = if !waits.is_empty() || fullscreen.asleep() || fullscreen.all_paused() {
+            quiet_since = None;
+            INFINITE
+        } else {
+            if e.input {
+                quiet_since = None;
+            }
+            let elapsed = quiet_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_millis();
+            if elapsed >= 1000 {
+                fullscreen.sleep();
+                quiet_since = None;
+                INFINITE
+            } else {
+                1000 - elapsed as u32
+            }
+        };
         // 大振りの直後には縮めず、描画が終わって5秒たった時に一度だけ解放する。
         let timeout = if !waits.is_empty() {
             idle_since = None;
@@ -743,9 +822,22 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         } else {
             INFINITE
         };
+        bench!(bench::phase(bench::WAIT));
         let status = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&waits), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            MsgWaitForMultipleObjectsEx(
+                Some(&waits),
+                timeout.min(resting),
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
         };
+        bench!(bench::count(if status == WAIT_TIMEOUT {
+            bench::WAKE_TIMEOUT
+        } else if status.0 as usize >= waits.len() {
+            bench::WAKE_MESSAGE
+        } else {
+            bench::WAKE_FRAME
+        }));
         match status {
             WAIT_TIMEOUT if waits.is_empty() => continue,
             WAIT_FAILED | WAIT_TIMEOUT => {
@@ -763,7 +855,12 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
 
 fn main() -> Result<()> {
     unsafe {
-        let mutex = CreateMutexW(None, false, w!("Local\\CursorFlow.Instance"))?;
+        let name = if bench::active() {
+            w!("Local\\CursorFlow.Bench")
+        } else {
+            w!("Local\\CursorFlow.Instance")
+        };
+        let mutex = CreateMutexW(None, false, name)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex)?;
             return Ok(());
@@ -772,6 +869,7 @@ fn main() -> Result<()> {
         renderer::register(instance)?;
         let owner = owner(instance)?;
         let result = run(instance, owner.0);
+        bench!(bench::finish());
         drop(owner);
         CloseHandle(mutex)?;
         result

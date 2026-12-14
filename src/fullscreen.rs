@@ -152,6 +152,7 @@ pub struct Watch {
     hooks: Vec<HWINEVENTHOOK>,
     coverage: Coverage,
     pending: Vec<HWND>,
+    asleep: bool,
 }
 
 impl Watch {
@@ -160,7 +161,13 @@ impl Watch {
             hooks: vec![],
             coverage: Coverage::default(),
             pending: vec![],
+            asleep: false,
         };
+        watch.listen()?;
+        Ok(watch)
+    }
+
+    fn listen(&mut self) -> Result<()> {
         for (from, to) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -168,6 +175,9 @@ impl Watch {
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
+            if !crate::bench::hooks() {
+                break;
+            }
             let hook = unsafe {
                 SetWinEventHook(
                     from,
@@ -182,9 +192,34 @@ impl Watch {
             if hook.is_invalid() {
                 return Err(Error::from_thread());
             }
-            watch.hooks.push(hook);
+            self.hooks.push(hook);
         }
-        Ok(watch)
+        Ok(())
+    }
+
+    pub fn asleep(&self) -> bool {
+        self.asleep
+    }
+
+    // ウィンドウやカーソルの位置の通知は、ほかのアプリの操作でも絶えず届く。
+    // 何も描いていない間は登録を外し、マウスを止めている間は一度も起こされないようにする。
+    pub fn sleep(&mut self) {
+        for hook in self.hooks.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        self.asleep = true;
+    }
+
+    // 登録を戻し、外していた間の変化を全ウィンドウから調べ直す。
+    // 戻り値は、休止する画面が変わったかどうか。
+    pub fn wake(&mut self) -> Result<bool> {
+        self.listen()?;
+        self.asleep = false;
+        let before = self.coverage.paused.clone();
+        self.update(true)?;
+        Ok(self.coverage.paused != before)
     }
 
     pub fn monitors(&self) -> &[RECT] {

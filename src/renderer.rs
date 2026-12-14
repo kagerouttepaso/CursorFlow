@@ -402,7 +402,10 @@ impl Pipeline {
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                // 1フレームの描画命令は数個。ドライバーが作業用スレッドへ渡すと、
+                // 受け渡しと待ち合わせの起床のほうが、描画そのものより高くつく。
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -748,6 +751,7 @@ impl Renderer {
         let bounds = constants.extent();
         let spray = particles::scaled_bounds(sparks, constants.particle_scale);
         for s in &mut self.screens {
+            bench!(crate::bench::phase(crate::bench::SCREEN));
             // 待機中に軌跡が消えた場合、消費済みの通知は次回の Present まで保持する。
             s.ready |= signaled == Some(s.wait);
             if s.paused {
@@ -809,6 +813,7 @@ impl Renderer {
             constants.quad = trail.map_or([0.; 4], |r| {
                 [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32]
             });
+            bench!(crate::bench::phase(crate::bench::DRAW));
             self.pipeline.draw(
                 s.view.as_ref().unwrap(),
                 if shade_only { s.size } else { full },
@@ -817,7 +822,9 @@ impl Renderer {
                 if stars.is_some() { sparks } else { &[] },
             )?;
             s.ready = false;
+            bench!(crate::bench::phase(crate::bench::PRESENT));
             s.present(dirty, next)?;
+            bench!(crate::bench::phase(crate::bench::SCREEN));
         }
         Ok(())
     }

@@ -602,6 +602,80 @@ fn translated_viewport_keeps_the_same_pixels() -> Result<()> {
     Ok(())
 }
 
+// CF_DUMP=<出力ファイル> cargo test --release dump_frames -- --ignored
+// 同じ入力から描いた合成前の画素の要約を書き出す。変更前後の出力を比べ、
+// 軽量化で見た目が変わっていないことを確かめる。値は GPU とドライバーごとに異なる。
+#[test]
+#[ignore = "変更前後の画素比較用"]
+fn dump_frames() -> Result<()> {
+    use std::fmt::Write;
+    let Some(out) = std::env::var_os("CF_DUMP") else {
+        return Ok(());
+    };
+    let gpu = Pipeline::new()?;
+    let digest = |bytes: &[u8]| {
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let lit = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        format!("{hash:016x} lit={lit}")
+    };
+    let mut text = String::new();
+    for (i, image) in preview::previews(&gpu, &Preset::default())?
+        .iter()
+        .enumerate()
+    {
+        let _ = writeln!(text, "preview {i} {}", digest(image));
+    }
+    for kind in crate::config::Kind::ALL {
+        let mut cfg = Preset::default();
+        cfg.select(kind);
+        let mut motion = Motion::default();
+        let mut marks = crate::effects::marks::Marks::default();
+        let mut knots = vec![];
+        let mut shaken = false;
+        for i in 0..=2200 {
+            let t = i as f64 * 0.001;
+            let s = t as f32;
+            // 円を描いてから大きく振り、通常の軌跡とシェイクの両方を通す。
+            let p = if i < 700 {
+                Point(320. + 150. * (s * 9.).cos(), 200. + 120. * (s * 9.).sin())
+            } else {
+                Point(
+                    320. + 700. * ((s - 0.7) * 25.).sin(),
+                    200. + 40. * ((s - 0.7) * 9.).sin(),
+                )
+            };
+            let p = Point(p.0.round(), p.1.round());
+            motion.push(p, t, 1., &cfg);
+            marks.push(p, t, 1., motion.energy(t, &cfg), &cfg);
+            if i % 50 != 25 || i < 100 {
+                continue;
+            }
+            let state = motion.frame(t, &cfg);
+            let frame = cfg.compose(&state, &mut knots);
+            let sparks = marks.sample(kind, state.time);
+            shaken |= frame.energy > 0.;
+            let mut c = Constants::scene(&frame, &knots);
+            c.frame[0] = [0., 0., 1. / 640., 1. / 400.];
+            if !knots.is_empty() {
+                c.quad = [0., 0., 640., 400.];
+            }
+            let _ = writeln!(
+                text,
+                "{kind:?} {i} energy={:.4} sparks={} {}",
+                frame.energy,
+                sparks.len(),
+                digest(&preview::readback(&gpu, &c, 640, 400, sparks)?)
+            );
+        }
+        // シェイクが発動しない入力では、シェイク中の画面を比べたことにならない。
+        assert!(shaken, "{kind:?} でシェイクが発動していない");
+    }
+    std::fs::write(out, text).unwrap();
+    Ok(())
+}
+
 #[test]
 fn failed_secondary_surface_keeps_primary_and_can_recover() -> Result<()> {
     let instance =
