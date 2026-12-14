@@ -36,6 +36,12 @@ float4 mirror(float4 surface) {
 #endif
 
 float4 materialPS(float2 p, uint group, uint mask) {
+    // 重なる画素は最初の矩形だけが描く。後続の矩形では発光計算に入らない。
+    [loop] while(firstbitlow(mask)<group) {
+        float4 b=bounds[firstbitlow(mask)];
+        if(all(p>=b.xy) && all(p<=b.zw)) return 0;
+        mask&=mask-1;
+    }
     float fromTip=length(p-pointer.xy)/scale;
 #if RIBBON_KIND == 7
     float tip=smoothstep(330,960,pointer.z);
@@ -46,6 +52,7 @@ float4 materialPS(float2 p, uint group, uint mask) {
     float gap=1-smoothstep(825,1575,pointer.z);
     float clear=smoothstep(17*gap-4,25*gap+0.01,fromTip);
 #endif
+    if(clear<=0) return 0;
     float4 light=0;
 #if RIBBON_KIND == 5
     float margin=knots[0].w;
@@ -60,12 +67,29 @@ float4 materialPS(float2 p, uint group, uint mask) {
         mask&=mask-1;
         float4 b=bounds[candidate];
         [branch] if (all(p>=b.xy) && all(p<=b.zw)) {
-            if (candidate<group) return 0;
             uint first=candidate*GROUP_SIZE;
             float4 a=knots[first];
-            [loop] for(uint i=first+1;i<=min(first+GROUP_SIZE,(uint)segments);++i) {
+#if RIBBON_KIND == 6
+            // 銀滴は液柱の末尾にまとめてある。液柱だけの区間群では
+            // 途中で粒の種類や終端を調べず、混在する末尾だけを個別に処理する。
+            [branch] if(first+GROUP_SIZE <= (uint)segments && knots[first+GROUP_SIZE].z>=0) {
+                [unroll] for(uint j=1;j<=(uint)GROUP_SIZE;++j) {
+                    float4 e=knots[first+j];
+                    float4 s=column(p,a,e);
+                    if(s.z>metal.z) metal=s;
+                    a=e;
+                }
+                continue;
+            }
+            [loop]
+#else
+            [unroll]
+#endif
+            for(uint k=1;k<=(uint)GROUP_SIZE;++k) {
+                uint i=first+k;
+                if(i>(uint)segments) break;
                 float4 e=knots[i];
-                if(e.z<0) {
+                [branch] if(e.z<0) {
 #if RIBBON_KIND == 5
                     float2 pos=p-e.xy;
                     float radius=max(.01,e.w);
@@ -98,17 +122,19 @@ float4 materialPS(float2 p, uint group, uint mask) {
                 // 最小になる t で、円周とその共通接線が一致する。
                 float2 v=e.xy-a.xy, rel=p-a.xy;
                 float l2=dot(v,v);
-                if(l2<1e-5) { a=e; continue; }
+                [branch] if(l2<1e-5) { a=e; continue; }
                 float dr=e.w-a.w;
                 // 伝播のほうが速い区間では、通過点に残した円だけを描く。
                 float wake=1-smoothstep(.38,.82,dr*rsqrt(l2));
-                if(wake<=0) { a=e; continue; }
+                [branch] if(wake<=0) { a=e; continue; }
                 float crossDist=abs(v.x*rel.y-v.y*rel.x);
                 float t=saturate((dot(rel,v)+dr*crossDist*rsqrt(max(1e-6,l2-dr*dr)))/l2);
                 float4 q=lerp(a,e,t);
                 float2 delta=p-q.xy;
                 float d=length(delta);
                 float r=q.w-margin;
+                // 外側は干渉も消え、内側の波としぶきの exp2 も 0 になる距離。
+                [branch] if(d-r>2*margin) { a=e; continue; }
                 float expansion=dr/max(.0001,(e.z-a.z)*curtain.y*scale);
                 float opening=smoothstep(14,92,expansion);
                 float band=lerp(.76*scale,.174*margin,smoothstep(.5,5,r/scale)*opening);
@@ -120,11 +146,11 @@ float4 materialPS(float2 p, uint group, uint mask) {
                 float slope=abs(dot(radial,v)+dr)*rsqrt(l2);
                 // 曲がり角の外側では前後の接点の間も同じ円弧が波頭になる。
                 // 隣の区間に入って距離が再び増す場合は円弧全体を残す。
-                if(t>=1 && i<(uint)segments) {
+                [flatten] if(t>=1 && i<(uint)segments) {
                     float4 following=knots[i+1];
                     float2 next=following.xy-e.xy;
                     float next2=dot(next,next);
-                    if(following.z>=0 && next2>1e-5) {
+                    [flatten] if(following.z>=0 && next2>1e-5) {
                         float turn=(dot(radial,next)+following.w-e.w)*rsqrt(next2);
                         slope=min(slope,max(0,turn));
                     }
@@ -146,7 +172,7 @@ float4 materialPS(float2 p, uint group, uint mask) {
                 if(overlap>interference.x)
                     interference=float3(overlap,x-earlier.z,x+earlier.z);
                 if(amplitude>earlier.x) earlier=float3(amplitude,q.z,x);
-                if(energy>0) {
+                [branch] if(energy>0) {
                     float phase=curtain.z-4.8*q.z*curtain.y;
                     float spray=sin(51*phase+1.6*sin(13*phase));
                     float lace=exp2(-1.2*pow(abs(x+2.-1.2*spray),2));
@@ -158,8 +184,10 @@ float4 materialPS(float2 p, uint group, uint mask) {
                 float4 q=lerp(a,e,t);
                 float2 delta=p-q.xy;
                 float d2=dot(delta,delta);
-                float dist=sqrt(d2);
                 float radius=max(.01,q.w);
+                // 半径の2倍を超えるとコロナは exp2(-156) 以下。細い枝の芯には2px残す。
+                [branch] if(d2>max(4.,4.*radius*radius)) { a=e; continue; }
+                float dist=sqrt(d2);
                 float power=abs(e.z)*saturate(radius/(scale*3.1));
                 float core=1-smoothstep(.026*radius,.062*radius+.90,dist);
                 float glow=exp2(-4.4*d2/(radius*radius))*(1-smoothstep(.65,1,dist/radius));
@@ -186,6 +214,8 @@ float4 materialPS(float2 p, uint group, uint mask) {
     float glow=.62*rings;
     light=max(light,float4(lerp(ice,hot,saturate(rings*.55))*glow,glow));
 #elif RIBBON_KIND == 6
+    // mirror の輪郭の外では反射色を求める必要がない。
+    [branch] if(metal.z < -1.1*metal.w) return 0;
     light=mirror(metal);
 #else
     light*=.16+.84*drive;

@@ -140,7 +140,10 @@ impl Preset {
         let energy = motion.focus;
         // 短い帯に模様を押し込まない。先端が止まりかけたときも、古い長い尾で
         // 装飾を引き延ばさないよう、直近半分の移動も見る。
-        let detail = if self.kind == Kind::Flow {
+        let detail = if matches!(
+            self.kind,
+            Kind::Flow | Kind::Wake | Kind::Mercury | Kind::Arc
+        ) {
             0.
         } else {
             motion.controls.as_ref().map_or(0., |path| {
@@ -175,14 +178,15 @@ impl Preset {
             * (1. + 0.35 * energy)
             * (1. + (self.style.breadth - 1.) * detail);
         let visible = if self.trail.enabled { 1. } else { energy };
-        let opacity = stroke(motion, width, out) * visible;
+        let length = stroke(motion, width, out);
+        let opacity = smooth(length / (9. * motion.scale)) * motion.light * visible;
         let mut speeds = [0.; 2];
         if !out.is_empty() {
             match self.kind {
                 Kind::Silk => silk::weave(out, motion, width, self.trail.lifetime),
                 Kind::Ink => ink_pressure(out, motion.scale, self.trail.lifetime),
                 Kind::Wake | Kind::Mercury | Kind::Arc => {
-                    speeds = materials::shape(self, motion, width, out);
+                    speeds = materials::shape(self, motion, width, length, out);
                 }
                 _ => {}
             }
@@ -260,5 +264,5 @@ fn stroke(motion: &MotionFrame, width: f32, out: &mut Vec<Knot>) -> f32 {
         out.clear();
         return 0.;
     }
-    smooth(length / (9. * scale)) * motion.light
+    length
 }

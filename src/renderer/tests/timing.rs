@@ -130,6 +130,7 @@ fn gpu_draw_time() -> Result<()> {
             0.,
             (|u| Point(240. * u, 96. * u)) as fn(f32) -> Point,
         ),
+        ("低速", MAX_SEGMENTS, 0., |u| Point(80. * u, 32. * u)),
         ("大円", MAX_SEGMENTS, 0., |u| {
             Point((u * TAU).cos(), (u * TAU).sin()) * 560.
         }),
@@ -165,11 +166,15 @@ fn gpu_draw_time() -> Result<()> {
             clip.bottom - clip.top
         );
         measure(&title, &|| gpu.draw(&view, full, clip, &c, &[]).unwrap())?;
-        if name == "大円" || energy > 0. {
-            for kind in crate::config::Kind::ALL.into_iter().skip(1) {
+        if name != "斜め移動" {
+            for kind in crate::config::Kind::ALL {
                 let mut cfg = Preset::default();
                 cfg.select(kind);
-                cfg.trail.lifetime = 0.3;
+                cfg.trail.lifetime = if matches!(name, "通常" | "低速") {
+                    0.5
+                } else {
+                    0.3
+                };
                 let mut marks = crate::effects::marks::Marks::default();
                 let mut motion = Motion::default();
                 for i in 0..=800 {

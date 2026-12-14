@@ -330,6 +330,23 @@ impl Constants {
         c.frame[3] = [style.core[0], style.core[1], style.core[2], frame.opacity];
         c.frame[4][..3].copy_from_slice(&style.edge);
         c.curtain = [frame.curtain_height, frame.duration, frame.phase, 0.];
+        if frame.kind == crate::config::Kind::Wake {
+            // 低速時は波がカーソルを追い越す。全区間で波頭が消える矩形を
+            // 描画前に除外する。波紋としぶきは負の u で、単独でも残す。
+            // f32 で各ビットを正確に渡せる範囲に収める。
+            const { assert!(MAX_SEGMENTS / GROUP_SIZE <= f32::MANTISSA_DIGITS as usize) }
+            let mut skip = 0u32;
+            for start in (0..knots.len().saturating_sub(1)).step_by(GROUP_SIZE) {
+                if knots[start..].windows(2).take(GROUP_SIZE).all(|pair| {
+                    let (a, b) = (pair[0], pair[1]);
+                    // シェーダーの境界 (0.82) 付近は GPU で判定する。
+                    b.u >= 0. && b.radius - a.radius >= 0.83 * (b.pos - a.pos).len()
+                }) {
+                    skip |= 1 << (start / GROUP_SIZE);
+                }
+            }
+            c.curtain[3] = skip as f32;
+        }
         c.pointer = [
             frame.center.0,
             frame.center.1,

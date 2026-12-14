@@ -1,10 +1,16 @@
 use super::{Kind, Knot, MotionFrame, Point, Preset, arc, smooth};
-use crate::limits::MAX_SEGMENTS;
+use crate::limits::{DENSE_LINKS, LINKS, MAX_SEGMENTS};
 
 // 太さと残光時間にかかわらず、手元の速度は同じ時間幅で測る。
 // 古い尾が速くても、いま狙っている位置をすぐに空ける。
-pub(super) fn shape(cfg: &Preset, m: &MotionFrame, width: f32, out: &mut Vec<Knot>) -> [f32; 2] {
-    let path: [Knot; MAX_SEGMENTS + 1] = std::array::from_fn(|i| out[i]);
+pub(super) fn shape(
+    cfg: &Preset,
+    m: &MotionFrame,
+    width: f32,
+    length: f32,
+    out: &mut Vec<Knot>,
+) -> [f32; 2] {
+    let path: [Knot; MAX_SEGMENTS + 1] = out.as_slice().try_into().unwrap();
     out.clear();
     let duration = 0.84 * cfg.trail.lifetime;
     // 折り返して始点に戻った場合も減速と取り違えない。
@@ -36,17 +42,18 @@ pub(super) fn shape(cfg: &Preset, m: &MotionFrame, width: f32, out: &mut Vec<Kno
         spray(&path, out, m, width, duration, cfg.kind);
     }
     debug_assert!(out.len() <= MAX_SEGMENTS + 1);
-    let average = path
-        .windows(2)
-        .map(|k| (k[0].pos - k[1].pos).len())
-        .sum::<f32>()
-        / (duration * m.scale);
+    let average = length / (duration * m.scale);
     [speed, average]
 }
 
+#[inline]
 pub(super) fn at(path: &[Knot], u: f32) -> Point {
     let u = u.clamp(0., 1.);
-    let i = path.partition_point(|k| k.u < u).max(1);
+    // stroke は先頭の DENSE_LINKS 区間を4分割、残りを2分割する。
+    // 節のちょうど上では従来どおり左の区間で補間し、丸めまで揃える。
+    let link = u * LINKS as f32;
+    let index = (2. * link + 2. * link.min(DENSE_LINKS as f32)) as usize;
+    let i = (index + usize::from(path[index].u < u)).max(1);
     let (a, b) = (path[i - 1], path[i]);
     a.pos.lerp(b.pos, (u - a.u) / (b.u - a.u))
 }
@@ -177,27 +184,31 @@ fn mercury(path: &[Knot], out: &mut Vec<Knot>, m: &MotionFrame, width: f32, dura
         if u >= 1. {
             break;
         }
-        let tick = (clock.floor() as i64 - i as i64) as u32;
-        let seed = hash(tick);
         let p = at(path, u);
-        let v = p - at(path, u + 0.012 / duration);
         let speed = flow(path, u, duration).len() / m.scale;
         let pull = smooth((speed - 760.) / 1680.) * smooth((u - 0.075) / 0.32);
-        let drift = 1. - (-age / 0.048).exp();
-        let side = Point(-v.1, v.0) * (1. / v.len().max(1.));
-        let carry = v * ((0.26 + 0.86 * seed) * drift * pull);
-        let lateral = side * ((hash(tick ^ 0x9e37) - 0.5) * width * 1.9 * drift * pull);
         let body = 0.86 - 0.49 * smooth((u - 0.06) / 0.75) + 0.10 * (1. - smooth(u / 0.26));
-        let size = body + (0.31 + 0.65 * seed - body) * pull;
+        // 液柱のままの節では、離れた滴の慣性と横ずれを計算しない。
+        let (pos, size) = if pull == 0. {
+            (p, body)
+        } else {
+            let tick = (clock.floor() as i64 - i as i64) as u32;
+            let seed = hash(tick);
+            let v = p - at(path, u + 0.012 / duration);
+            let drift = 1. - (-age / 0.048).exp();
+            let side = Point(-v.1, v.0) * (1. / v.len().max(1.));
+            let carry = v * ((0.26 + 0.86 * seed) * drift * pull);
+            let lateral = side * ((hash(tick ^ 0x9e37) - 0.5) * width * 1.9 * drift * pull);
+            (
+                p + carry + lateral,
+                body + (0.31 + 0.65 * seed - body) * pull,
+            )
+        };
         let radius = width
             * size
             * (1. - smooth((u - 0.43) / 0.57))
             * thickness(passage_speed(path, u, duration, m.scale));
-        let next = Knot {
-            pos: p + carry + lateral,
-            u,
-            radius,
-        };
+        let next = Knot { pos, u, radius };
         let stretch = (next.pos - prev.pos).len() / (prev.radius + next.radius).max(m.scale);
         let strain = smooth((stretch - 0.38) / 1.15);
         let tension = smooth((u - 0.09) / 0.36) * smooth((speed - 580.) / 1300.);
@@ -221,8 +232,12 @@ fn mercury(path: &[Knot], out: &mut Vec<Knot>, m: &MotionFrame, width: f32, dura
     }
     for k in out {
         let u = k.u;
+        let fade = 1. - smooth((u - 0.22) / 0.19);
+        if fade == 0. {
+            break;
+        }
         let born = m.time - f64::from(u * duration);
-        let fluid = smooth(u / 0.056) * (1. - smooth((u - 0.22) / 0.19));
+        let fluid = smooth(u / 0.056) * fade;
         if fluid > 0. {
             let bulge = 0.28 * undulation(born * 36., 329) + 0.17 * undulation(born * 61., 171);
             let v = flow(path, u, duration);

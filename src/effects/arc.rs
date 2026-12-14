@@ -41,15 +41,21 @@ impl Field {
         }
         self.time = t;
         self.last = p;
+        let dt = (t - self.started) as f32;
+        if dt <= 0.046 {
+            return;
+        }
         let source = self.anchor.unwrap();
         let gap = (p - source).len() / scale;
-        let dt = (t - self.started) as f32;
-        let speed = self.travel / dt.max(0.001);
+        if gap <= 20. {
+            return;
+        }
+        let speed = self.travel / dt;
         let seed = self.strikes[0].seed.wrapping_add(1);
         let distance = 44. + hash(seed ^ 137) * 42. + smooth(speed / 3200.) * 116.;
         // 方向転換でも電位差を解放する。円周をなぞらず、弧を横切る弦になる。
         let bent = self.travel > gap * 1.3 && self.travel > 74.;
-        if gap > 20. && dt > 0.046 && (gap > distance || bent || (dt > 0.135 && gap > 34.)) {
+        if gap > distance || bent || (dt > 0.135 && gap > 34.) {
             self.strikes[1] = self.strikes[0];
             // 曲がっている時は一つ前の帯電点へも飛び移れる。折れ線のように
             // 直前の放電の終端と次の始点が常につながることを避ける。

@@ -9,7 +9,7 @@ cbuffer Frame : register(b0) {
     float4 box;
     float4 knots[MAX_SEGMENTS + 1];
     float4 bounds[MAX_SEGMENTS / GROUP_SIZE];
-    float4 curtain; // 最大高さ、軌跡の時間幅、揺れの位相、予備
+    float4 curtain; // 最大高さ、軌跡の時間幅、揺れの位相、描画不要な区間群
     float4 pointer; // 操作点のデスクトップ座標、直近と軌跡全体の速度
 };
 
@@ -18,6 +18,12 @@ float4 ribbonVS(uint id : SV_VertexID, out nointerpolation uint group : TEXCOORD
                 out nointerpolation uint mask : TEXCOORD1,
                 out float2 clipDistance : SV_ClipDistance) : SV_Position {
     group = id / 6;
+    uint skip = (uint)curtain.w;
+    if ((skip & (1u << group)) != 0) {
+        mask = 0;
+        clipDistance = -1;
+        return 0;
+    }
     id %= 6;
     uint corner = id - (id >= 3 ? 1 : 0);
     if (id == 4) corner = 1;
@@ -36,7 +42,7 @@ float4 ribbonVS(uint id : SV_VertexID, out nointerpolation uint group : TEXCOORD
     mask = 0;
     [loop] for (uint i = 0; i * GROUP_SIZE < (uint)segments; ++i) {
         float4 other = bounds[i];
-        if (all(b.xy <= other.zw) && all(b.zw >= other.xy)) {
+        if (!(skip & (1u << i)) && all(b.xy <= other.zw) && all(b.zw >= other.xy)) {
             mask |= 1u << i;
             // 最初の矩形が後続の光も描くので、後続との重なりは必ず残す。
             if (i > group) {
