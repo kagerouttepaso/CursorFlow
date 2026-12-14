@@ -31,6 +31,9 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(
 );
 const RESET: usize = 100;
 const STARTUP: usize = 101;
+const SHAKE_ONLY: usize = 102;
+// トレイからの切り替え。対応するコントロールはない。
+const TOGGLE_TRAIL: usize = 103;
 const TBM_GETPOS: u32 = WM_USER;
 const METER: usize = 1;
 
@@ -38,7 +41,7 @@ const WIDTH: i32 = 816;
 const COLUMNS: usize = 4;
 const CARD_STEP: i32 = 118;
 const EXTRA: i32 = (Kind::ALL.len().div_ceil(COLUMNS) as i32 - 1) * CARD_STEP;
-const HEIGHT: i32 = 568 + EXTRA;
+const HEIGHT: i32 = 602 + EXTRA;
 const HEADING: usize = 110;
 const NOTE: usize = 111;
 const VALUE: usize = 112;
@@ -329,28 +332,30 @@ impl Panel {
             self.gauges[i] = self.child(label, "", OWNER_DRAW, GAUGE + i, [26, y + 29, 352, 7])?;
         }
         self.outcome = self.child(label, "", plain, VALUE, [26, 403, 352, 46])?;
+        let checkbox = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
         self.child(
             w!("BUTTON"),
-            "",
-            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            STARTUP,
+            "マウスを振ったときだけ軌跡を表示する",
+            checkbox,
+            SHAKE_ONLY,
             [26, 450, 352, 30],
         )?;
+        self.child(w!("BUTTON"), "", checkbox, STARTUP, [26, 484, 352, 30])?;
         self.sliders([
             (0, "短い距離で反応", "長い距離で反応"),
             (1, "小さく振る", "大きく振る"),
             (5, "暗くしない", "暗くする"),
         ])?;
         self.pages[1] = self.controls[start..].iter().map(|c| c.0).collect();
-        self.child(label, "", OWNER_DRAW, RULE, [24, 500, 768, 1])?;
+        self.child(label, "", OWNER_DRAW, RULE, [24, 534, 768, 1])?;
         self.status = self.child(
             label,
             "変更はすぐに反映され、自動で保存されます",
             plain,
             NOTE,
-            [25, 523, 494, 24],
+            [25, 557, 494, 24],
         )?;
-        self.button(RESET, "このプリセットを初期化", [562, 515, 230, 36])?;
+        self.button(RESET, "このプリセットを初期化", [562, 549, 230, 36])?;
         for (_, rect) in &mut self.controls[below_cards..] {
             rect[1] += EXTRA;
         }
@@ -518,6 +523,10 @@ impl Panel {
         COMMAND.set(CARD + kind as usize);
     }
 
+    pub fn toggle_trail_from_tray(&self) {
+        COMMAND.set(TOGGLE_TRAIL);
+    }
+
     pub fn set_previews(&self, images: Vec<Vec<u8>>) {
         paint::PREVIEWS.replace(images);
         if !self.hwnd.is_invalid() {
@@ -578,6 +587,14 @@ impl Panel {
             self.mark(SWATCH + i, (cfg.color() == Color::Fixed(color)) as isize);
         }
         self.mark(PICK, paint::rgb(cfg.rgb()).0 as isize);
+        unsafe {
+            SendMessageW(
+                self.control(SHAKE_ONLY),
+                BM_SETCHECK,
+                Some(WPARAM(!cfg.trail.enabled as usize)),
+                None,
+            );
+        }
         for (s, &(bar, value)) in SLIDERS.iter().zip(&self.rows) {
             let pos = s.position(cfg);
             unsafe {
@@ -652,6 +669,12 @@ impl Panel {
                 }
                 return Ok(false);
             }
+            SHAKE_ONLY => {
+                cfg.trail.enabled =
+                    unsafe { SendMessageW(self.control(SHAKE_ONLY), BM_GETCHECK, None, None) }.0
+                        != BST_CHECKED.0 as isize;
+            }
+            TOGGLE_TRAIL => cfg.trail.enabled = !cfg.trail.enabled,
             RESET => {
                 if self.common {
                     cfg.reset_shake()

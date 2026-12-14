@@ -134,6 +134,8 @@ struct Saved {
     kind: Kind,
     profiles: BTreeMap<Kind, TrailConfig>,
     shake: ShakeConfig,
+    // 普段の軌跡を出さず、マウスを振ったときだけ表示する。全プリセット共通。
+    shake_only: bool,
     // 旧版の軌跡設定を初回読み込みで Flow に引き継ぐ。
     #[serde(skip_serializing)]
     trail: Option<TrailConfig>,
@@ -295,6 +297,7 @@ impl Preset {
             cfg.others.entry(Kind::Flow).or_insert(old);
         }
         cfg.trail = cfg.others.remove(&cfg.kind).unwrap_or_default();
+        cfg.trail.enabled = !saved.shake_only;
         let selected = cfg.kind;
         for kind in Kind::ALL {
             cfg.select(kind);
@@ -318,6 +321,7 @@ impl Preset {
             kind: self.kind,
             profiles,
             shake: self.shake.clone(),
+            shake_only: !self.trail.enabled,
             trail: None,
         };
         let tmp = path.with_extension("tmp");
@@ -481,7 +485,7 @@ fn legacy_flow_and_individual_colors_survive_switches_and_restart() {
     assert_eq!(cfg.rgb(), [123, 0, 32]);
     cfg.save(&path).unwrap();
     let mut loaded = Preset::load(&path).unwrap();
-    assert!(loaded.trail.enabled);
+    assert!(!loaded.trail.enabled);
     assert_eq!(loaded.kind, Kind::Ink);
     assert_eq!(loaded.color(), Color::System);
     loaded.set_accent([65, 32, 105]);
@@ -523,7 +527,8 @@ fn settings_round_trip_clamp_and_restore_defaults() {
     }
     cfg.save(&path).unwrap();
     let mut loaded = Preset::load(&path).unwrap();
-    assert!(loaded.trail.enabled);
+    // マウスを振ったときだけ表示する設定も、再起動後に保つ。
+    assert!(!loaded.trail.enabled);
     for s in SLIDERS {
         assert_eq!(s.position(&mut loaded), s.max);
     }

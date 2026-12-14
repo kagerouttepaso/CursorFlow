@@ -142,7 +142,7 @@ impl Tray {
         let tip = if enabled {
             "CursorFlow"
         } else {
-            "CursorFlow（軌跡を一時停止中）"
+            "CursorFlow（マウスを振ったときだけ表示）"
         };
         self.data.szTip.fill(0);
         for (dst, c) in self.data.szTip.iter_mut().zip(tip.encode_utf16()) {
@@ -176,13 +176,14 @@ impl Tray {
             let root = Menu(CreatePopupMenu()?);
             AppendMenuW(
                 root.0,
-                MF_STRING,
+                MF_STRING
+                    | if cfg.trail.enabled {
+                        MF_UNCHECKED
+                    } else {
+                        MF_CHECKED
+                    },
                 TOGGLE,
-                if cfg.trail.enabled {
-                    w!("軌跡の一時停止")
-                } else {
-                    w!("軌跡の再開")
-                },
+                w!("マウスを振ったときだけ表示"),
             )?;
             AppendMenuW(root.0, MF_STRING, SETTINGS, w!("設定..."))?;
             AppendMenuW(root.0, MF_SEPARATOR, 0, None)?;
@@ -605,8 +606,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         }
         open_menu |= e.menu;
         if e.toggle {
-            cfg.trail.enabled = !cfg.trail.enabled;
-            tray.update(cfg.trail.enabled, false);
+            panel.toggle_trail_from_tray();
         }
         let mut interrupted = false;
         if screens_changed && let Some(gpu) = renderer.as_mut() {
@@ -615,16 +615,22 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 .position()
                 .is_some_and(|p| gpu.active_scale(p).is_none());
         }
-        if e.menu || e.toggle || listening_changed || interrupted {
+        let old_color = cfg.color();
+        let old_kind = cfg.kind;
+        let old_enabled = cfg.trail.enabled;
+        let changed = panel.apply(&mut cfg, path.as_deref())?;
+        // トレイと設定画面のどちらで切り替えても、表示中の軌跡を引き継がない。
+        let toggled = cfg.trail.enabled != old_enabled;
+        if toggled {
+            tray.update(cfg.trail.enabled, false);
+        }
+        if e.menu || toggled || listening_changed || interrupted {
             motion = Motion::default();
             marks = effects::marks::Marks::default();
         }
-        if e.menu || e.toggle || screens_changed {
+        if e.menu || toggled || screens_changed {
             input = Input::default();
         }
-        let old_color = cfg.color();
-        let old_kind = cfg.kind;
-        let changed = panel.apply(&mut cfg, path.as_deref())?;
         let theme_changed =
             if e.settings || (changed && cfg.color().follows_accent() && accent.is_none()) {
                 cfg.set_accent(
@@ -669,7 +675,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
                 || changed
                 || theme_changed
                 || e.menu
-                || e.toggle
+                || toggled
                 || interrupted
                 || screens_changed
             {
