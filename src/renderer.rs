@@ -27,6 +27,7 @@ use windows::{
 };
 
 const CLASS: windows::core::PCWSTR = w!("CursorFlow.Ribbon");
+const NON_RUDE: windows::core::PCWSTR = w!("NonRudeHWND");
 pub const CHECK_DEVICE: u32 = WM_APP + 2;
 
 unsafe extern "system" fn overlay(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -36,6 +37,10 @@ unsafe extern "system" fn overlay(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
             WM_CLOSE => LRESULT(0),
+            WM_NCDESTROY => {
+                let _ = RemovePropW(hwnd, NON_RUDE);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_PAINT | WM_DPICHANGED => {
                 if msg == WM_PAINT {
                     let mut ps = PAINTSTRUCT::default();
@@ -136,6 +141,13 @@ impl Screen {
                 Some(instance),
                 None,
             )?);
+            // 画面と同じ大きさでも、軌跡の表示でシェルが全画面モードに
+            // 入らないよう、最初の表示より前にモニターごとに指定する。
+            SetPropW(
+                window.0,
+                NON_RUDE,
+                Some(HANDLE(ptr::without_provenance_mut(1))),
+            )?;
             SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA)?;
             let scale = GetDpiForWindow(window.0) as f32 / 96.;
             let size = viewport::compact(RECT {

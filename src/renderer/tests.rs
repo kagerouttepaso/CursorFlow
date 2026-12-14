@@ -415,6 +415,12 @@ fn failed_secondary_surface_keeps_primary_and_can_recover() -> Result<()> {
     };
     renderer.refresh_areas(instance, owner.0, &[primary])?;
     let window = renderer.screens[0].window.0;
+    // 初回表示より先にシェルの全画面判定から除外する。
+    let check_overlay = |hwnd| unsafe {
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        assert_eq!(GetPropW(hwnd, w!("NonRudeHWND")).0 as usize, 1);
+    };
+    check_overlay(window);
     // 幅ゼロの仮想画面はDXGIの合成用スワップチェーンを作れない。
     let mut secondary = RECT {
         left: 240,
@@ -432,5 +438,6 @@ fn failed_secondary_surface_keeps_primary_and_can_recover() -> Result<()> {
     renderer.refresh_areas(instance, owner.0, &[primary, secondary])?;
     assert_eq!(renderer.screens.len(), 2);
     assert_eq!(renderer.screens[0].window.0, window);
+    check_overlay(renderer.screens[1].window.0);
     Ok(())
 }
