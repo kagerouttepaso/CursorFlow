@@ -150,6 +150,16 @@ VeilVertex silkVS(uint id : SV_VertexID, uint row : SV_InstanceID) {
     return surfaceTriangle(id,silkPoint(i+s,row+s),silkPoint(i+1,row),silkPoint(i,row+1));
 }
 
+// 乗算済みRGBを保ち、白地で灰色の影になる分だけ背景を透かす。
+// αはRGBの最大値を下回らせず、無彩色や暗い指定色、濃い芯の陰影は残す。
+float4 translucent(float4 p, float strength = 1, float preserve = 1) {
+    float peak = max(p.r,max(p.g,p.b));
+    float chroma = peak-min(p.r,min(p.g,p.b));
+    float shade = min(max(0,p.a-peak),1.5*chroma);
+    p.a -= .92*strength*shade*(1-preserve*smoothstep(.40,.88,p.a));
+    return p;
+}
+
 float4 silkPS(VeilVertex v) : SV_Target {
     float2 d = v.position.xy+viewportOffset-v.base;
     float3 uv = v.uv+d.x*v.dx+d.y*v.dy;
@@ -168,7 +178,7 @@ float4 silkPS(VeilVertex v) : SV_Target {
     float2 span=abs(v.dx.xy)+abs(v.dy.xy);
     alpha *= 1-smoothstep(.18,.65,span.y);
     alpha *= smoothstep(.01,.12,u)*(1-smoothstep(.44,.93,u))*opacity;
-    return float4(silk*alpha,alpha);
+    return translucent(float4(silk*alpha,alpha));
 }
 
 float4 curtainPS(VeilVertex v) : SV_Target {
@@ -187,7 +197,7 @@ float4 curtainPS(VeilVertex v) : SV_Target {
     // 折り返しで幅が1画素を切る三角形と、下端の段差をなじませる。
     float2 span = abs(v.dx.xy) + abs(v.dy.xy);
     a *= (1-smoothstep(.012,.054,span.x)) * smoothstep(0,max(.008,.75*span.y),h);
-    return float4(rgb*a,a);
+    return translucent(float4(rgb*a,a));
 }
 
 // 粒は発生した時刻と速度を持ち、帯の外へ出た後も個別に描く。
@@ -222,6 +232,12 @@ SparkVertex sparkVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     return v;
 }
 
+float3 pigment() {
+    float high=max(ice.r,max(ice.g,ice.b));
+    float low=min(ice.r,min(ice.g,ice.b));
+    return lerp(blue,ice*ice,.87*smoothstep(.18,.72,high-low));
+}
+
 float4 sparkPS(SparkVertex v) : SV_Target {
     [branch] if (presetIndex == 4) {
         float2 uv = v.uv;
@@ -233,10 +249,10 @@ float4 sparkPS(SparkVertex v) : SV_Target {
         float edge = (r-.73)*v.light.z;
         float a = (1-smoothstep(-.48,.48,edge))*v.light.x;
         float lip = smoothstep(-1.05,-.16,edge)*saturate(v.light.z-1.);
-        float3 tint = lerp(ice,blue,.56*lip);
+        float3 tint = lerp(ice,pigment(),.56*lip);
         float gleam = 1-smoothstep(.08,.21,length(uv+float2(.17,.29)));
         tint = lerp(tint,hot,.57*gleam*saturate(v.light.z-2.));
-        return float4(tint*a,a);
+        return translucent(float4(tint*a,a));
     }
     // 芯の輪郭は約1画素でなじませ、小さな粒にも明暗差を残す。
     float glint=v.light.y, radius=v.light.z;
@@ -252,9 +268,11 @@ float4 sparkPS(SparkVertex v) : SV_Target {
     float rays=(1-smoothstep(.06,.92+1.15*flare,crossDistance))*(1-smoothstep(.08+.18*flare,.96,r));
     float halo=(.08+.32*flare)*exp2(-12*r*r);
     float flash=glint+.65*flare;
-    float alpha=saturate(.52*fringe+.68*pin+halo+1.25*flash*rays)*v.light.x;
-    float3 tint=lerp(lerp(blue,ice,.48),lerp(hot,1,.86*glint),saturate(pin+flash*rays));
-    return float4(tint*alpha,alpha);
+    float alpha=saturate(.62*fringe+.68*pin+halo+1.5*flash*rays)*v.light.x;
+    float3 tint=lerp(pigment(),ice,.43);
+    float shine=saturate(.78*pin+.52*glint*smoothstep(.60,1,rays));
+    tint=lerp(tint,lerp(hot,1,.68*glint),shine);
+    return translucent(float4(tint*alpha,alpha));
 }
 
 // 定数にして他のプリセットの分岐や、Flow では不要な交差判定をコンパイル時に除く。
@@ -273,7 +291,7 @@ float4 shadeTrail(float best, float u, float across, float widthPx, uint segment
     float core = 1-smoothstep(0.006,0.065,r2);
     float body = exp2(-26*r2)*best;
     float a = saturate(glow*(0.32+0.24*charge) + body*0.46 + core*0.22);
-    float3 bright = lerp(ice,hot,charge*charge);
+    float3 bright = lerp(ice,hot,charge*charge*(kind==0 ? .18+.82*core : 1));
     float3 rgb = lerp(blue,bright,saturate(core*0.65+body*0.35+charge*glow*0.22));
     // 糸と幕は短くなっても光線に変えず、それぞれの形のまま消す。
     float focus = kind==1 || kind==2 ? 0 : 1-detail;
@@ -317,7 +335,7 @@ float4 shadeTrail(float best, float u, float across, float widthPx, uint segment
             // 筆圧が増すと穂先が分かれ、地色が細くのぞく。
             float bristle = exp2(-pow(abs(d-.67*width)/brush,2))*.075/brush;
             a *= 1-(.65+.22*energy)*bristle*smoothstep(.03,.20,u);
-            rgb = lerp(blue,lerp(ice,hot,.28*charge),ink*(.74+.26*saturate(.5-d)));
+            rgb = lerp(pigment(),lerp(ice,hot,.10*charge),ink*(.74+.26*saturate(.5-d)));
             rgb = lerp(rgb,hot,.64*glint);
         }
         // ごく短い帯だけ糸や筆の模様を抑える。強く振っても固有の形を保つ。
@@ -325,7 +343,8 @@ float4 shadeTrail(float best, float u, float across, float widthPx, uint segment
         rgb = lerp(rgb,peakColor,focus);
     }
     a *= opacity;
-    return float4(rgb*a,a);
+    // 交差する線はそれぞれの色からαを決めてから重ねる。
+    return translucent(float4(rgb*a,a),1,kind==0 || kind==3 ? 0 : 1);
 }
 
 float4 ribbonPS(float4 pos : SV_Position, nointerpolation uint group : TEXCOORD0,

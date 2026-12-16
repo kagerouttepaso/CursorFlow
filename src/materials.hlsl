@@ -201,7 +201,10 @@ float4 materialPS(float2 p, uint group, uint mask) {
             }
         }
     }
+    float strength=1;
 #if RIBBON_KIND == 5
+    // 波頭の周りのにじみは透かし、内側に並ぶ細い円弧には陰影を残す。
+    strength=1-.56*smoothstep(.01,.16,arcs-crest);
     // 位相差に沿う筋に、山同士が出会う位置の短い輝きを重ねる。
     float contrast=interference.x*dot(cos(.76*interference.yz),float2(.75,.25));
     float lift=max(0,contrast), hollow=max(0,-contrast);
@@ -220,5 +223,5 @@ float4 materialPS(float2 p, uint group, uint mask) {
 #else
     light*=.16+.84*drive;
 #endif
-    return light*(opacity*clear);
+    return translucent(light*(opacity*clear),strength);
 }
