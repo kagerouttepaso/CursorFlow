@@ -6,6 +6,8 @@ SetCompressor /SOLID zlib
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "FileFunc.nsh"
+Var UpdatePid
 
 !define PRODUCT "CursorFlow"
 !define PUBLISHER "kagerouttepaso"
@@ -77,7 +79,14 @@ Section "CursorFlow" Main
     !insertmacro CheckRunning
     SetOutPath "$INSTDIR"
     SetOverwrite on
-    File "..\target\release\${APP}"
+    ; 展開に失敗しても今の本体を壊さない。同じディレクトリで置換する。
+    GetTempFileName $1 "$INSTDIR"
+    File /oname=$1 "..\target\release\${APP}"
+    System::Call 'kernel32::MoveFileExW(w r1, w "$INSTDIR\${APP}", i 1) i.r2'
+    ${If} $2 == 0
+        Delete "$1"
+        Abort
+    ${EndIf}
     File "..\THIRD-PARTY-NOTICES.txt"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\${APP}"
@@ -116,10 +125,45 @@ Function .onInit
     ${EndIf}
     SetRegView 64
     SetShellVarContext current
+    ; アプリからの更新だけ終了を待つ。通常の /S では勝手に起動しない。
+    ${If} ${Silent}
+        ${GetParameters} $0
+        ${GetOptions} $0 "/UPDATE=" $UpdatePid
+        ${If} $UpdatePid != ""
+            ReadRegStr $1 HKCU "${ARP}" "InstallLocation"
+            ${If} $1 != "$INSTDIR"
+                SetErrorLevel 2
+                Quit
+            ${EndIf}
+            System::Call 'kernel32::OpenProcess(i 0x100000, i 0, i $UpdatePid) p.r1'
+            ${If} $1 != 0
+                System::Call 'kernel32::WaitForSingleObject(p r1, i 30000) i.r2'
+                System::Call 'kernel32::CloseHandle(p r1)'
+                ${If} $2 != 0
+                    SetErrorLevel 2
+                    Quit
+                ${EndIf}
+            ${EndIf}
+        ${EndIf}
+        ClearErrors
+    ${EndIf}
     ; 更新時は前回の自動起動設定を引き継ぐ。
     ReadRegStr $0 HKCU "${RUN}" "${PRODUCT}"
     ${If} $0 == '"$INSTDIR\${APP}"'
         !insertmacro SelectSection ${Startup}
+    ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+    ${If} $UpdatePid != ""
+        Exec '"$INSTDIR\${APP}"'
+    ${EndIf}
+FunctionEnd
+
+Function .onInstFailed
+    ${If} $UpdatePid != ""
+        MessageBox MB_OK|MB_ICONEXCLAMATION "CursorFlow の更新に失敗しました。"
+        Exec '"$INSTDIR\${APP}"'
     ${EndIf}
 FunctionEnd
 
@@ -137,6 +181,7 @@ Section "Uninstall"
     Delete "$SMPROGRAMS\${PRODUCT}.lnk"
     DeleteRegKey HKCU "${ARP}"
     Delete "$INSTDIR\${APP}"
+    Delete "$INSTDIR\CursorFlow-Update.exe"
     Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
     Delete "$INSTDIR\Uninstall.exe"
     ; 利用者の設定と、インストーラーが置いていないファイルは残す。

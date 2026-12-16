@@ -119,6 +119,10 @@ fn complement(accent: [u8; 3]) -> [u8; 3] {
 
 #[derive(Clone, Debug, Default)]
 pub struct Preset {
+    // インストールの有無は実行中のパスで決め、共有の設定から復元しない。
+    pub installed: bool,
+    pub disable_updates: bool,
+    pub skipped_version: Option<String>,
     pub kind: Kind,
     pub style: crate::effects::Style,
     pub trail: TrailConfig,
@@ -131,6 +135,10 @@ pub struct Preset {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Saved {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    disable_updates: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_version: Option<String>,
     kind: Kind,
     profiles: BTreeMap<Kind, TrailConfig>,
     shake: ShakeConfig,
@@ -288,6 +296,8 @@ impl Preset {
     pub fn load(path: &Path) -> io::Result<Self> {
         let saved: Saved = serde_json::from_slice(&fs::read(path)?)?;
         let mut cfg = Self {
+            disable_updates: saved.disable_updates,
+            skipped_version: saved.skipped_version,
             kind: saved.kind,
             others: saved.profiles,
             shake: saved.shake,
@@ -318,6 +328,8 @@ impl Preset {
         let mut profiles = self.others.clone();
         profiles.insert(self.kind, self.trail.clone());
         let saved = Saved {
+            disable_updates: self.disable_updates,
+            skipped_version: self.skipped_version.clone(),
             kind: self.kind,
             profiles,
             shake: self.shake.clone(),

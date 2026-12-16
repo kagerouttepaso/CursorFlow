@@ -30,6 +30,7 @@ mod motion;
 mod renderer;
 mod settings;
 mod startup;
+mod update;
 
 use config::{Kind, Preset};
 use motion::{Motion, Point};
@@ -58,12 +59,15 @@ const RETRY_TRAY: usize = 2;
 const TOGGLE: usize = 1;
 const EXIT: usize = 2;
 const SETTINGS: usize = 3;
+const CHECK_UPDATE: usize = 4;
 const SELECT: usize = 10;
 const SINGLE_CLICK: usize = 3;
 
 // Win32 が同期的に再入しても、メッセージ処理と描画が同じ状態を可変借用しない。
 #[derive(Default, Clone, Copy)]
 struct Events {
+    update_due: bool,
+    update_ready: bool,
     input: bool,
     check: bool,
     rebuild: bool,
@@ -112,6 +116,8 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => events.rebuild = true,
             WM_TIMER if wp.0 == RETRY_GPU => events.rebuild = true,
             WM_TIMER if wp.0 == RETRY_TRAY => events.tray = true,
+            WM_TIMER if wp.0 == update::TIMER => events.update_due = true,
+            update::READY => events.update_ready = true,
             CHECK_DEVICE => events.check = true,
             WM_TIMER if wp.0 == SINGLE_CLICK => {
                 let _ = KillTimer(Some(hwnd), SINGLE_CLICK);
@@ -186,7 +192,7 @@ impl Tray {
         }
     }
 
-    fn menu(&self, cfg: &Preset) -> Result<usize> {
+    fn menu(&self, cfg: &Preset, updating: bool) -> Result<usize> {
         struct Menu(HMENU);
         impl Drop for Menu {
             fn drop(&mut self) {
@@ -227,6 +233,18 @@ impl Tray {
                 )?;
             }
             AppendMenuW(root.0, MF_SEPARATOR, 0, None)?;
+            if cfg.installed {
+                if updating {
+                    AppendMenuW(
+                        root.0,
+                        MF_STRING | MF_GRAYED,
+                        CHECK_UPDATE,
+                        w!("更新を確認中…"),
+                    )?;
+                } else {
+                    AppendMenuW(root.0, MF_STRING, CHECK_UPDATE, w!("更新を確認"))?;
+                }
+            }
             AppendMenuW(root.0, MF_STRING, EXIT, w!("終了"))?;
             let _ = SetForegroundWindow(owner);
             let id = TrackPopupMenu(
@@ -560,6 +578,11 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         .and_then(|p| Preset::load(p).ok())
         .unwrap_or_default();
     bench!(bench::configure(&mut cfg));
+    cfg.installed = !bench::active() && update::installed();
+    if cfg.installed {
+        update::cleanup();
+    }
+    let mut updater = update::Updater::default();
     let mut panel = settings::Panel::default();
     // 標準色・固定色だけで使う場合、設定を開くまで WinRT の読み込みは不要。
     let mut accent = None;
@@ -587,6 +610,7 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         EXPLORER.set(RegisterWindowMessageW(w!("TaskbarCreated")));
     }
     tray.update(cfg.trail.enabled, true);
+    updater.schedule(hwnd, &cfg);
     EVENTS.set(Events {
         rebuild: true,
         ..Default::default()
@@ -665,7 +689,34 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         let old_color = cfg.color();
         let old_kind = cfg.kind;
         let old_enabled = cfg.trail.enabled;
+        let disabled = cfg.disable_updates;
         let changed = panel.apply(&mut cfg, path.as_deref())?;
+        if disabled != cfg.disable_updates {
+            updater.schedule(hwnd, &cfg);
+        } else if e.update_due {
+            updater.start(hwnd, &cfg, false);
+        }
+        if e.update_ready
+            && let Some(action) = updater.finish()
+        {
+            match action {
+                update::Action::Skip(version) => {
+                    cfg.skipped_version = Some(version);
+                    if !path.as_ref().is_some_and(|p| cfg.save(p).is_ok()) {
+                        update::notify("スキップするバージョンを保存できませんでした。");
+                    }
+                }
+                update::Action::Install(setup) => {
+                    if panel.save_before_update(&cfg, path.as_deref()) && setup.launch() {
+                        return Ok(());
+                    }
+                    update::notify(
+                        "設定の保存またはセットアップの起動に失敗しました。現在の版を引き続き使えます。",
+                    );
+                }
+                update::Action::Done => {}
+            }
+        }
         // トレイと設定画面のどちらで切り替えても、表示中の軌跡を引き継がない。
         let toggled = cfg.trail.enabled != old_enabled;
         if toggled {
@@ -758,7 +809,8 @@ fn run(instance: HINSTANCE, hwnd: HWND) -> Result<()> {
         }
         if open_menu && waits.is_empty() {
             open_menu = false;
-            match tray.menu(&cfg).unwrap_or(0) {
+            match tray.menu(&cfg, updater.busy()).unwrap_or(0) {
+                CHECK_UPDATE => updater.start(hwnd, &cfg, true),
                 EXIT => return panel.flush(&cfg, path.as_deref(), true),
                 TOGGLE => EVENTS.set(Events {
                     toggle: true,

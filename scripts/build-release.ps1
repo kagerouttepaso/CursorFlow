@@ -1,7 +1,8 @@
 # 公開用のビルドでは、依存ライブラリのデバッグ文字列にもユーザーのパスを残さない。
 [CmdletBinding()]
-param([switch] $AppOnly, [switch] $Offline)
+param([switch] $AppOnly, [switch] $Offline, [switch] $SignUpdate)
 $ErrorActionPreference = 'Stop'
+if ($AppOnly -and $SignUpdate) { throw 'Signing requires a setup build.' }
 $root = Split-Path -Parent $PSScriptRoot
 $previous = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $root
@@ -27,6 +28,7 @@ try {
     Get-FileHash -LiteralPath $exe -Algorithm SHA256
     if (-not $AppOnly) {
         & (Join-Path $root 'installer\build.ps1')
+        if ($SignUpdate) { & (Join-Path $PSScriptRoot 'sign-update.ps1') }
     }
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $previous

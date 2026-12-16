@@ -34,6 +34,7 @@ const STARTUP: usize = 101;
 const SHAKE_ONLY: usize = 102;
 // トレイからの切り替え。対応するコントロールはない。
 const TOGGLE_TRAIL: usize = 103;
+const AUTO_UPDATE: usize = 104;
 const TBM_GETPOS: u32 = WM_USER;
 const METER: usize = 1;
 
@@ -341,6 +342,15 @@ impl Panel {
             [26, 450, 352, 30],
         )?;
         self.child(w!("BUTTON"), "", checkbox, STARTUP, [26, 484, 352, 30])?;
+        if cfg.installed {
+            self.child(
+                w!("BUTTON"),
+                "GitHub で更新を自動的に確認する",
+                checkbox,
+                AUTO_UPDATE,
+                [424, 484, 368, 30],
+            )?;
+        }
         self.sliders([
             (0, "短い距離で反応", "長い距離で反応"),
             (1, "小さく振る", "大きく振る"),
@@ -588,6 +598,14 @@ impl Panel {
         }
         self.mark(PICK, paint::rgb(cfg.rgb()).0 as isize);
         unsafe {
+            if cfg.installed {
+                SendMessageW(
+                    self.control(AUTO_UPDATE),
+                    BM_SETCHECK,
+                    Some(WPARAM(!cfg.disable_updates as usize)),
+                    None,
+                );
+            }
             SendMessageW(
                 self.control(SHAKE_ONLY),
                 BM_SETCHECK,
@@ -668,6 +686,11 @@ impl Panel {
                     SetWindowTextW(self.status, message)?;
                 }
                 return Ok(false);
+            }
+            AUTO_UPDATE if cfg.installed => {
+                cfg.disable_updates =
+                    unsafe { SendMessageW(self.control(AUTO_UPDATE), BM_GETCHECK, None, None) }.0
+                        != BST_CHECKED.0 as isize;
             }
             SHAKE_ONLY => {
                 cfg.trail.enabled =
@@ -762,6 +785,10 @@ impl Panel {
             self.flush(cfg, path, false)?;
         }
         Ok(changed)
+    }
+
+    pub fn save_before_update(&self, cfg: &Preset, path: Option<&Path>) -> bool {
+        self.pending.is_none() || path.is_some_and(|p| cfg.save(p).is_ok())
     }
 
     pub fn flush(&mut self, cfg: &Preset, path: Option<&Path>, exiting: bool) -> Result<()> {
