@@ -193,7 +193,9 @@ float4 materialPS(float2 p, uint group, uint mask) {
                 float glow=exp2(-4.4*d2/(radius*radius))*(1-smoothstep(.65,1,dist/radius));
                 float corona=exp2(-39*d2/(radius*radius));
                 float alpha=saturate((.42*glow+.55*corona+1.13*core)*power);
-                float3 color=lerp(blue,ice,corona);
+                // 白い芯のすぐ外に色を集め、遠い光は薄く広げる。
+                float3 color=lerp(blue,ice,corona*(1-.86*shadowReduction));
+                alpha*=1-.48*shadowReduction*(1-corona)*(1-core);
                 color=lerp(color,lerp(hot,1,.81),core);
                 light=max(light,float4(color*alpha,alpha));
 #endif

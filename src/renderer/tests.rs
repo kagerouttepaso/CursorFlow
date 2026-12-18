@@ -25,6 +25,60 @@ fn preset_cards_are_distinct() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pastel_trails_fade_to_white_without_a_gray_outline() -> Result<()> {
+    use crate::config::{Color, Kind};
+    let gpu = Pipeline::new()?;
+    let mut cfg = Preset::default();
+    for kind in [Kind::Flow, Kind::Silk, Kind::Comet, Kind::Ink, Kind::Arc] {
+        cfg.select(kind);
+        cfg.set_color(Color::Fixed([255, 201, 231]));
+        assert_eq!(cfg.rgb(), [255, 201, 231]);
+        let colored_edge = matches!(kind, Kind::Ink | Kind::Arc);
+        if colored_edge {
+            // 枝の交差では線ごとのRGBの最大値が合成される。色相は合成前の縁で照合する。
+            let [r, g, b] = cfg.style.edge;
+            assert!(((r - b) / (r - g) - (255. - 231.) / (255. - 201.)).abs() < 1e-5);
+        }
+        let mut motion = Motion::default();
+        for i in 0..=200 {
+            motion.push(Point(20. + i as f32, 64.), i as f64 * 0.001, 1., &cfg);
+        }
+        for power in [0., 1.] {
+            let mut state = motion.frame(0.2, &cfg);
+            state.focus = power;
+            state.locating = power > 0.;
+            let mut knots = vec![];
+            let mut frame = cfg.compose(&state, &mut knots);
+            frame.dim = 0.;
+            let mut c = Constants::scene(&frame, &knots);
+            c.frame[0] = [0., 0., 1. / 256., 1. / 128.];
+            c.quad = [0., 0., 256., 128.];
+            let data = pixels(&gpu, &c, 256, 128)?;
+            let mut strongest = 0;
+            for &[b, g, r, a] in data.as_chunks::<4>().0 {
+                // 白地に合成すると赤は 255-(a-r)。灰色の影が色差を上回らないこと。
+                assert!(g <= b && b <= r && r <= a, "{kind:?} {power}");
+                if colored_edge {
+                    // 絵の具と放電は輪郭にも灰色の成分を残さない。
+                    assert!(a - r <= 1, "{kind:?} {power}: {r} {g} {b} {a}");
+                } else {
+                    assert!(a - r <= r - g + 2, "{kind:?} {power}: {r} {g} {b} {a}");
+                }
+                strongest = strongest.max(r - g);
+            }
+            // Ink と Arc では地色より鮮やかな縁がある。ほかの3種は元の淡さを保つ。
+            let expected = if colored_edge { 55..=118 } else { 10..=56 };
+            assert!(
+                expected.contains(&strongest),
+                "{kind:?} {power}: {strongest}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn precision_moves_and_stops_keep_the_target_clear_at_maximum_width() -> Result<()> {
     use crate::config::Kind;

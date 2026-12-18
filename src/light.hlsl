@@ -11,6 +11,7 @@ cbuffer Frame : register(b0) {
     float4 bounds[MAX_SEGMENTS / GROUP_SIZE];
     float4 curtain; // 最大高さ、軌跡の時間幅、揺れの位相、描画不要な区間群
     float4 pointer; // 操作点のデスクトップ座標、直近と軌跡全体の速度
+    float shadowReduction;
 };
 
 // 帯を区間群ごとの矩形で描き、大円の内側や斜め移動時の広い空白を除外する。
@@ -156,7 +157,12 @@ float4 translucent(float4 p, float strength = 1, float preserve = 1) {
     float peak = max(p.r,max(p.g,p.b));
     float chroma = peak-min(p.r,min(p.g,p.b));
     float shade = min(max(0,p.a-peak),1.5*chroma);
-    p.a -= .92*strength*shade*(1-preserve*smoothstep(.40,.88,p.a));
+    float relief = preserve*smoothstep(.40,.88,p.a);
+    p.a -= .92*strength*shade*(1-relief);
+    // 淡い主色では色差が小さく、上の補正だけでは暗い縁が残る。
+    // 白地での灰色成分 (α−peak) に色差で上限を設け、布の折り目や筆跡には陰影を残す。
+    float excess = max(0,p.a-peak-(.18+.24*relief)*chroma);
+    p.a -= shadowReduction*excess;
     return p;
 }
 
@@ -232,10 +238,10 @@ SparkVertex sparkVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     return v;
 }
 
-float3 pigment() {
+float3 pigment(float strength = 1) {
     float high=max(ice.r,max(ice.g,ice.b));
     float low=min(ice.r,min(ice.g,ice.b));
-    return lerp(blue,ice*ice,.87*smoothstep(.18,.72,high-low));
+    return lerp(blue,ice*ice,strength*.87*smoothstep(.18,.72,high-low));
 }
 
 float4 sparkPS(SparkVertex v) : SV_Target {
@@ -249,9 +255,9 @@ float4 sparkPS(SparkVertex v) : SV_Target {
         float edge = (r-.73)*v.light.z;
         float a = (1-smoothstep(-.48,.48,edge))*v.light.x;
         float lip = smoothstep(-1.05,-.16,edge)*saturate(v.light.z-1.);
-        float3 tint = lerp(ice,pigment(),.56*lip);
+        float3 tint = lerp(ice,pigment(1-shadowReduction),.56*lip);
         float gleam = 1-smoothstep(.08,.21,length(uv+float2(.17,.29)));
-        tint = lerp(tint,hot,.57*gleam*saturate(v.light.z-2.));
+        tint = lerp(tint,1,.88*gleam*saturate(v.light.z-2.));
         return translucent(float4(tint*a,a));
     }
     // 芯の輪郭は約1画素でなじませ、小さな粒にも明暗差を残す。
@@ -330,13 +336,18 @@ float4 shadeTrail(float best, float u, float across, float widthPx, uint segment
             float aa = max(.05,.68/max(widthPx,0.01));
             float ink = 1-smoothstep(-aa,aa,border);
             float brush = max(.075, .68/max(widthPx,.01));
-            float glint = exp2(-pow(abs(d+.58*width)/brush,2))*.075/brush;
+            // 盛り上がった絵の具の片側に光源が映り込む。細い筆先では反射も弱める。
+            float spec = (d-.36*width)/brush;
+            float glint = exp2(-1.55*spec*spec)*.075/brush;
+            float sheen = exp2(-.09*spec*spec);
             a = (1-smoothstep(.06-aa,.06+aa,border))*taper;
             // 筆圧が増すと穂先が分かれ、地色が細くのぞく。
             float bristle = exp2(-pow(abs(d-.67*width)/brush,2))*.075/brush;
-            a *= 1-(.65+.22*energy)*bristle*smoothstep(.03,.20,u);
-            rgb = lerp(pigment(),lerp(ice,hot,.10*charge),ink*(.74+.26*saturate(.5-d)));
-            rgb = lerp(rgb,hot,.64*glint);
+            a *= 1-(.55+.22*energy)*bristle*smoothstep(.18,.62,u);
+            float pool = smoothstep(0,.65,-d);
+            float bounce = exp2(-.46*pow(abs(d+.68*width)/brush,2));
+            rgb = lerp(pigment(1-shadowReduction),ice,ink*(1-.44*pool));
+            rgb = lerp(rgb,1,saturate(.78*glint+.20*sheen+.22*bounce)*ink);
         }
         // ごく短い帯だけ糸や筆の模様を抑える。強く振っても固有の形を保つ。
         a = lerp(a,peakAlpha,focus);

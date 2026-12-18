@@ -16,6 +16,7 @@ pub struct Style {
     pub core: [f32; 3],
     pub edge: [f32; 3],
     pub hot: [f32; 3],
+    pub shadow_reduction: f32,
     pub breadth: f32,
     pub boost_width: f32,
     pub pre_glow: f32,
@@ -68,20 +69,46 @@ impl Style {
             Kind::Mercury => ([0.75, 0.85, 0.97], [0.11, 0.15, 0.24]),
             Kind::Arc => ([0.68, 0.51, 1.], [0.21, 0.09, 0.93]),
         };
+        let mut shadow_reduction = 0.;
         if let Some(color) = rgb {
             core = color.map(|v| v as f32 / 255.);
+            let [r, g, b] = core;
+            let high = r.max(g).max(b);
+            let low = r.min(g).min(b);
+            let range = high - low;
             // 暗い色でも黒背景に輪郭が残るよう、外側の明度を反転する。
             edge = if kind == Kind::Aurora {
                 Self::aurora_edge(core)
-            } else if color.iter().copied().max().unwrap() < 85 {
+            } else if high < 85. / 255. {
                 core.map(|v| v * 0.6 + 0.40)
+            } else if matches!(kind, Kind::Ink | Kind::Arc) {
+                // 色相を保ったまま縁の彩度を上げる。暗色・無彩色には元の陰影を残す。
+                shadow_reduction = smooth((high - 0.45) / 0.3) * smooth(range / 0.12);
+                // 絵の具の縁は地色より明るくせず、放電は白い芯の周囲まで発光させる。
+                let (peak, gain) = if kind == Kind::Ink {
+                    (high, 1.85)
+                } else {
+                    (1., 2.1)
+                };
+                let gain = (peak / range.max(0.01)).min(gain);
+                core.map(|v| {
+                    let shade = v * 0.48;
+                    let tint = peak - (high - v) * gain;
+                    shade + shadow_reduction * (tint - shade)
+                })
             } else {
+                if !matches!(kind, Kind::Wake | Kind::Mercury) {
+                    shadow_reduction = smooth((high - 0.8) / 0.2)
+                        * smooth((low - 0.35) / 0.25)
+                        * smooth(range / 0.1);
+                }
                 core.map(|v| v * 0.48)
             };
         }
         Self {
             core,
             edge,
+            shadow_reduction,
             hot: if kind == Kind::Flow && rgb.is_none() {
                 [0.82, 1., 1.]
             } else {

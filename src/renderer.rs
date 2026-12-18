@@ -284,6 +284,8 @@ struct Constants {
     bounds: [[f32; 4]; MAX_SEGMENTS / GROUP_SIZE],
     curtain: [f32; 4],
     pointer: [f32; 4],
+    shadow_reduction: f32,
+    padding: [f32; 3],
 }
 
 impl Constants {
@@ -297,6 +299,8 @@ impl Constants {
             bounds: [[0.; 4]; MAX_SEGMENTS / GROUP_SIZE],
             curtain: [0.; 4],
             pointer: [0.; 4],
+            shadow_reduction: 0.,
+            padding: [0.; 3],
         };
         c.knots[..knots.len()].copy_from_slice(knots);
         c.frame[4][3] = knots.len().saturating_sub(1) as f32;
@@ -319,6 +323,7 @@ impl Constants {
         let mut c = Self::new(knots);
         let style = frame.style;
         c.hot = style.hot;
+        c.shadow_reduction = style.shadow_reduction;
         c.particle_scale = particles::shake_scale(frame);
         c.frame[1] = [0., 0., frame.scale, frame.energy];
         c.frame[2] = [
